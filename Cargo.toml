@@ -3,6 +3,11 @@ name = "agent-bus"
 version = "0.2.20"
 edition = "2021"
 description = "Minimal A2A-shaped MCP message broker for coordinating CLI agent sessions"
+license = "MIT"
+repository = "https://github.com/tanguc/agent-bus"
+readme = "README.md"
+keywords = ["mcp", "agent", "message-bus", "coordination", "cli"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "agent-bus"
