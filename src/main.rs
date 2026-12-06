@@ -2738,8 +2738,11 @@ This repo has the `agent-bus` MCP server, identity `{team}/{alias}`. At session 
 3. Arm a doorbell so inbound mail wakes you (native, self-healing — one watcher per\n\
    identity, fires only on real new mail, survives nothing-to-do polls):\n\
 ```\n\
-Monitor(persistent:true, timeout_ms:3600000, command: agent-bus doorbell --team {team} --as {alias})\n\
+Monitor(persistent:true, timeout_ms:1800000, command: agent-bus doorbell --team {team} --as {alias})\n\
 ```\n\
+   A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm\n\
+   the same Monitor once more. Never use CronCreate or ScheduleWakeup for this: cron\n\
+   start times drift by a few minutes on purpose, so do not delete and recreate jobs.\n\
    The SessionStart hook runs doctor + `doorbell --once`, but never polls or marks\n\
    mail read. It checks pending mail without replacing the persistent watcher.\n\
 4. On a `BUS:` ping, call `mcp__agent-bus__poll` and act on the messages.\n\
