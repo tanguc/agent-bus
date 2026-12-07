@@ -29,6 +29,12 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod pool;
+
+// tests that repoint AGENT_BUS_HOME, or read back files under it, hold this lock
+#[cfg(test)]
+pub(crate) static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn version_string() -> String {
     format!(
         "agent-bus {} (git {}, built {})",
@@ -116,6 +122,7 @@ fn short_id() -> String {
 // ---------------------------------------------------------------- storage
 fn init_schema(conn: &Connection) {
     conn.execute_batch(SCHEMA).expect("init schema");
+    conn.execute_batch(pool::POOL_SCHEMA).expect("init pool schema");
     migrate_schema(conn);
 }
 
@@ -898,7 +905,7 @@ fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
         )))?;
         for (task_id, rt, ra, st, sa, state) in rows.flatten() {
-            if !peer_exists(conn, &rt, &ra) {
+            if !pool::is_pool_team(&rt) && !peer_exists(conn, &rt, &ra) {
                 orphans.push(json!({
                     "task_id": task_id, "to": format!("{}/{}", rt, ra),
                     "from": format!("{}/{}", st, sa), "state": state,
@@ -913,7 +920,8 @@ fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
         let mut stmt = conn.prepare("SELECT team, alias FROM cursors")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         for (t, a) in rows.flatten() {
-            if !peer_exists(conn, &t, &a) {
+            // pool cursors belong to sessions, not peers (pool members expire on their own)
+            if !pool::is_pool_team(&t) && !peer_exists(conn, &t, &a) {
                 dead.push(json!({"team": t, "alias": a}));
             }
         }
@@ -1150,8 +1158,12 @@ fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Valu
         "register" if args["ephemeral"].as_bool().unwrap_or(false)
                             => tool_guest(conn, team, alias, args),
         "register"          => tool_register(conn, team, alias, args),
-        "send"              => tool_send(conn, team, alias, args),
-        "poll"              => tool_poll(conn, team, alias),
+        "send"              => pool::send(conn, team, alias, args),
+        "poll"              => pool::poll(conn, team, alias),
+        "pool_join"         => pool::tool_pool_join(conn, team, alias, args),
+        "pool"              => pool::tool_pool(conn, team, alias),
+        "pool_role"         => pool::tool_pool_role(conn, team, alias, args),
+        "help"              => Ok(pool::tool_help(args)),
         "peek" | "history"  => tool_peek(conn, args),
         "tasks"             => tool_tasks(conn, team, alias, args),
         "peers"             => tool_peers(conn, team, args),
@@ -1211,6 +1223,7 @@ fn print_msgs(msgs: &[Value]) {
             m["to"].as_str().unwrap_or("?")
         );
         let mut meta = vec![m["type"].as_str().unwrap_or("message").to_string()];
+        if let Some(c) = m["channel"].as_str() { meta.insert(0, c.to_string()); }
         if let Some(s) = m["state"].as_str()   { if !s.is_empty() { meta.push(s.into()); } }
         if let Some(t) = m["task_id"].as_str() { if !t.is_empty() { meta.push(format!("task {}", t)); } }
         meta.push(ago(m["at"].as_i64().unwrap_or(0)));
@@ -1229,6 +1242,13 @@ fn emit(cmd: &str, v: &Value, flags: &HashMap<String, String>) {
     if flags.contains_key("json") { println!("{}", v); return; }
     if !v["ok"].as_bool().unwrap_or(true) {
         eprintln!("✗ {}", v["error"].as_str().unwrap_or("unknown error"));
+        if let Some(w) = v["why"].as_str() { eprintln!("  why:  {}", w); }
+        if let Some(n) = v["next"].as_array() {
+            for (i, x) in n.iter().filter_map(|x| x.as_str()).enumerate() {
+                eprintln!("  {} {}", if i == 0 { "next:" } else { "     " }, x);
+            }
+        }
+        if let Some(r) = v["read"].as_str() { eprintln!("  read: {}", r); }
         // delete-team refusal lists the agents that block it
         if let Some(a) = v["agents"].as_array() {
             let ids: Vec<&str> = a.iter().filter_map(|x| x.as_str()).collect();
@@ -1238,6 +1258,16 @@ fn emit(cmd: &str, v: &Value, flags: &HashMap<String, String>) {
     }
     match cmd {
         "poll" | "peek" => {
+            if let Some(rc) = v.get("role_changed") {
+                println!("! role changed: {} -> {}", rc["from"].as_str().unwrap_or("?"), rc["to"].as_str().unwrap_or("?"));
+                if let Some(w) = rc["why"].as_str() { println!("  {}", w); }
+                if let Some(n) = rc["handover_note"].as_str() { println!("  handover note: {}", n); }
+                for x in rc["next"].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { println!("  - {}", x); }
+                println!();
+            }
+            if let Some(n) = v["external_withheld"].as_i64() {
+                println!("○ {} external message{} waiting for the master (you are a worker)", n, plural(n as usize));
+            }
             let msgs = v["messages"].as_array().cloned().unwrap_or_default();
             if msgs.is_empty() {
                 println!("○ no {}messages", if cmd == "poll" { "new " } else { "" });
@@ -1296,6 +1326,35 @@ fn emit(cmd: &str, v: &Value, flags: &HashMap<String, String>) {
             println!("● renamed team '{}' → '{}'{}", v["from"].as_str().unwrap_or("?"), v["to"].as_str().unwrap_or("?"), tail);
         }
         "register" => println!("● registered {}", v["id"].as_str().unwrap_or("?")),
+        "pool" => {
+            if let Some(y) = v["you"].as_str() { println!("● you are {}  ({})", y, v["role"].as_str().unwrap_or("?")); }
+            else if let Some(r) = v["role"].as_str() { println!("● role: {}", r); }
+            if let Some(m) = v["master"].as_object() {
+                println!("  master: {}  (epoch {}, {}, {})", m["name"].as_str().unwrap_or("?"),
+                    m["epoch"].as_i64().unwrap_or(0), m["via"].as_str().unwrap_or("?"), ago(m["since"].as_i64().unwrap_or(0)));
+            } else if let Some(m) = v["master"].as_str() {
+                println!("  master: {}", m);
+            } else if v.get("master").is_some() {
+                println!("  master: none (external mail goes to whichever session polls)");
+            }
+            if let Some(ms) = v["members"].as_array() {
+                println!("  members:");
+                for m in ms {
+                    println!("    {}{:<24} {:<10} seen {}", if m["you"].as_bool().unwrap_or(false) { "*" } else { " " },
+                        m["name"].as_str().unwrap_or("?"), m["role"].as_str().unwrap_or("?"), ago(m["last_seen"].as_i64().unwrap_or(0)));
+                }
+            }
+            if let Some(n) = v["handover_note"].as_str() { println!("  handover note: {}", n); }
+            if let Some(n) = v["external_waiting"].as_i64() { println!("  external mail waiting: {}", n); }
+            if let Some(d) = v["doorbells"].as_array() {
+                println!("  doorbells to arm:");
+                for x in d.iter().filter_map(|x| x.as_str()) { println!("    {}", x); }
+            }
+            for key in ["how", "next"] {
+                for x in v[key].as_array().into_iter().flatten().filter_map(|x| x.as_str()) { println!("  - {}", x); }
+            }
+            if let Some(n) = v["note"].as_str() { println!("  {}", n); }
+        }
         "guest" => {
             if v["ok"].as_bool().unwrap_or(false) {
                 println!("● claimed guest {}", v["id"].as_str().unwrap_or("?"));
@@ -1403,7 +1462,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message. to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically.",
+            "description": "Send a message. to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. 'ticket:<id>' answers a message that ended with a ticket line; a ticket takes exactly one reply. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
             "inputSchema": {"type":"object","required":["to","body"],"properties":{
                 "to":      {"type":"string"},
                 "body":    {"type":"string"},
@@ -1414,7 +1473,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "poll",
-            "description": "Fetch new messages since last poll; advances cursor. Excludes broadcast self-echo. Writes receipts.",
+            "description": "Fetch new messages since last poll; advances cursor. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
             "inputSchema": {"type":"object","properties":{
                 "ack": {"type":"string","description":"optional, ignored — reserved; lets clients emit a well-formed arg"}
             }}
@@ -1451,6 +1510,34 @@ fn tools_list() -> Value {
                 "days": {"type":"integer","description":"messages older than this many days are deleted"},
                 "guests": {"type":"boolean","description":"if true, only expire guest peers"},
                 "all": {"type":"boolean","description":"with guests=true, force-expire every guest"}
+            }}
+        },
+        {
+            "name": "pool_join",
+            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set; the repo behaves like before pools). Call again after the user renames the session.",
+            "inputSchema": {"type":"object","properties":{
+                "name": {"type":"string","description":"optional fixed name; overrides the session title until another name is given"}
+            }}
+        },
+        {
+            "name": "pool",
+            "description": "Show this repo's pool: members, their roles, who is master and since when. Read-only.",
+            "inputSchema": {"type":"object","properties":{}}
+        },
+        {
+            "name": "pool_role",
+            "description": "Change who is master of this repo's pool. ONLY call this when the user explicitly asks in this session (e.g. 'become master', 'give master to api'); never decide it yourself. take: this session becomes master. give: the current master hands the role to the session named in to, with an optional note for it. release: the master steps down and the repo goes back to no master. Every change is announced to the whole pool; the old master's external doorbell stops on its own.",
+            "inputSchema": {"type":"object","required":["action"],"properties":{
+                "action": {"type":"string","enum":["take","give","release"]},
+                "to":     {"type":"string","description":"session name, for give"},
+                "note":   {"type":"string","description":"handover note for the new master (open threads, waiting replies)"}
+            }}
+        },
+        {
+            "name": "help",
+            "description": "The agent-bus manual for a topic (default: pools). Errors point at it with read: agent-bus help pools#<section>.",
+            "inputSchema": {"type":"object","properties":{
+                "topic": {"type":"string","description":"pools"}
             }}
         },
         {
@@ -1677,7 +1764,7 @@ fn print_teams(conn: &Connection, teams: &[(String, i64)]) {
     println!();
 }
 
-fn valid_name(s: &str) -> bool { !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains('/') }
+fn valid_name(s: &str) -> bool { !s.is_empty() && !s.contains(char::is_whitespace) && !s.contains('/') && !s.contains('~') }
 
 fn create_team_interactive(conn: &Connection, existing: &[(String, i64)]) {
     let cwd_base = std::env::current_dir()
@@ -1818,7 +1905,21 @@ fn watch_doorbell<F: FnMut()>(
     lock: &Path,
     pid: i32,
     tick: std::time::Duration,
+    ring: F,
+) {
+    watch_doorbell_guarded(flag, lock, pid, tick, ring, || None)
+}
+
+// stop() returning Some(line) ends the watch after printing that line; it runs before
+// the lock check so a replaced master learns why, even if the new master already took
+// over the external doorbell lock
+fn watch_doorbell_guarded<F: FnMut(), G: FnMut() -> Option<String>>(
+    flag: &Path,
+    lock: &Path,
+    pid: i32,
+    tick: std::time::Duration,
     mut ring: F,
+    mut stop: G,
 ) {
     let _ = fs::write(lock, pid.to_string());
     let mut last = read_flag_count(flag);
@@ -1826,6 +1927,11 @@ fn watch_doorbell<F: FnMut()>(
 
     loop {
         std::thread::sleep(tick);
+        if let Some(line) = stop() {
+            println!("{}", line);
+            if watcher_pid(lock) == Some(pid) { let _ = fs::remove_file(lock); }
+            return;
+        }
         if watcher_pid(lock) != Some(pid) { return; }
         let cur = read_flag_count(flag);
         if cur > last { ring(); }
@@ -1839,9 +1945,30 @@ fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
     let team  = cli_team(flags);
     let alias = cli_alias(flags);
     let once  = flags.contains_key("once") || pos.first().map(|s| s == "check").unwrap_or(false);
+    let tick  = std::time::Duration::from_millis(2000);
+
+    // pool doorbell: one per session, keyed by session id under the repo's pool
+    if let Some(sid) = flags.get("session") {
+        let pk = pool::pool_key(&team, &alias);
+        let flag = flag_path(&pk, sid);
+        if let Some(p) = flag.parent() { fs::create_dir_all(p).ok(); }
+        let ring = || println!("POOL: new message in the pool of {}/{} — call agent-bus poll()", team, alias);
+        if once {
+            if read_flag_count(&flag) > 0 { ring(); }
+            return;
+        }
+        watch_doorbell(&flag, &lock_path(&pk, sid), std::process::id() as i32, tick, ring);
+        return;
+    }
 
     let flag = flag_path(&team, &alias);
     if let Some(p) = flag.parent() { fs::create_dir_all(p).ok(); }
+
+    // external mail belongs to the pool's master once one is set
+    if let Some(line) = pool::external_fence(&team, &alias) {
+        if !once { println!("{}", line); }
+        return;
+    }
 
     // startup checks must not displace the persistent watcher
     if once {
@@ -1850,13 +1977,45 @@ fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
     }
 
     let lock = lock_path(&team, &alias);
-    watch_doorbell(
+    let (t, a) = (team.clone(), alias.clone());
+    watch_doorbell_guarded(
         &flag,
         &lock,
         std::process::id() as i32,
-        std::time::Duration::from_millis(2000),
+        tick,
         || ring_doorbell(&team, &alias),
+        move || pool::external_fence(&t, &a),
     );
+}
+
+// agent-bus pool [join [--name n] | take | give <name> | release] [--note ..]
+fn cli_pool(flags: &HashMap<String, String>, pos: &[String]) {
+    let conn = open_db();
+    let (team, alias) = (cli_team(flags), cli_alias(flags));
+    let sub = pos.first().map(|s| s.as_str()).unwrap_or("");
+    let mut args = json!({});
+    if let Some(n) = flags.get("note") { args["note"] = json!(n); }
+    let v = match sub {
+        "" | "show" => call_tool(&conn, &team, &alias, "pool", &args),
+        "join" => {
+            if let Some(n) = flags.get("name") { args["name"] = json!(n); }
+            call_tool(&conn, &team, &alias, "pool_join", &args)
+        }
+        "take" | "release" => {
+            args["action"] = json!(sub);
+            call_tool(&conn, &team, &alias, "pool_role", &args)
+        }
+        "give" => {
+            args["action"] = json!("give");
+            args["to"] = json!(pos.get(1).cloned().unwrap_or_default());
+            call_tool(&conn, &team, &alias, "pool_role", &args)
+        }
+        other => {
+            eprintln!("error: unknown pool action `{}` (show, join, take, give <name>, release)", other);
+            std::process::exit(2);
+        }
+    };
+    emit("pool", &v, flags);
 }
 
 fn cli_sync(flags: &HashMap<String, String>) {
@@ -2823,7 +2982,8 @@ fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "whoami"               => (&["team", "as"], 0),
         "doctor"               => (&["team", "as", "quiet", "repair"], 0),
         "install-hook"         => (&[], 0),
-        "doorbell"             => (&["team", "as", "once"], 1), // positional: "check"
+        "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
+        "pool"                 => (&["team", "as", "name", "note"], 2), // positionals: action [name]
         "sync"                 => (&["fix"], 0),
         _                      => (&[], 0),
     }
@@ -2839,7 +2999,11 @@ fn usage() -> &'static str {
      poll [--team t] [--as a]\n\
      peek [--limit N] [--task-id id] [--since-id N]   read-only; no cursor advance\n\
      tasks [--filter open|all|mine|for-me] [--limit N]   bounded rollup (default open, 50)\n\
-     doorbell [--team t --as a] [--once]   self-healing inbound-mail watcher\n\
+     doorbell [--team t --as a] [--once] [--session id]   self-healing inbound-mail watcher;\n\
+     \x20                            --session watches one session's pool mailbox\n\
+     pool [join [--name n] | take | give <name> | release] [--note ..]\n\
+     \x20                            sessions of one repo: members, roles, master swap\n\
+     help pools                    manual for pools (master/worker, tickets, errors)\n\
      prune [--days N] [--guests [--all]]\n\
      peers [--team t|*] [--unread]\n\
      roster                        alias for peers (my team)\n\
@@ -2875,6 +3039,14 @@ fn main() {
     let (flags, pos) = parse_args(&argv[2.min(argv.len())..]);
 
     // --help anywhere wins, before any command runs or any prompt opens
+    if cmd == "help" && pos.first().is_some() {
+        let v = pool::tool_help(&json!({"topic": pos[0]}));
+        match v["text"].as_str() {
+            Some(t) => println!("{}", t),
+            None => { eprintln!("error: no help topic `{}` (try: agent-bus help pools)", pos[0]); std::process::exit(2); }
+        }
+        return;
+    }
     if matches!(cmd, "help" | "--help" | "-h") || flags.contains_key("help") || flags.contains_key("h") {
         println!("{}", usage());
         return;
@@ -2886,6 +3058,7 @@ fn main() {
         "prune", "peers", "roster", "teams", "create-team", "delete-team",
         "rename-team", "register", "guest", "unregister", "whoami",
         "doctor", "doorbell", "install-hook", "sync", "version", "--version", "-V",
+        "pool",
     ];
     if !COMMANDS.contains(&cmd) {
         eprintln!("error: unknown command `{}`\n", cmd);
@@ -2918,6 +3091,7 @@ fn main() {
         "whoami"              => cli_whoami(&flags),
         "doctor"              => cli_doctor(&flags),
         "doorbell"            => cli_doorbell(&flags, &pos),
+        "pool"                => cli_pool(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),
         "sync"                => cli_sync(&flags),
         "version" | "--version" | "-V" => println!("{}", version_string()),
@@ -3900,7 +4074,7 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["name"], "agent-bus");
         assert!(handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let resp = handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 9);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 13);
     }
 
     #[test]
@@ -4121,13 +4295,17 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_string_lossy();
+        // restore, never unset: an unset AGENT_BUS_HOME sends every parallel test's
+        // flag files into the real ~/.agent-bus
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (home, db) = (std::env::var_os("AGENT_BUS_HOME"), std::env::var_os("AGENT_BUS_DB"));
         std::env::set_var("AGENT_BUS_HOME", &tmp);
         std::env::set_var("AGENT_BUS_DB", tmp.join("bus.db"));
         std::env::set_var("AGENT_BUS_ALLOW_NO_GIT", "1");
         install_claude(tmp.to_string_lossy().as_ref(), "sergen", "no-git", &exe);
         std::env::remove_var("AGENT_BUS_ALLOW_NO_GIT");
-        std::env::remove_var("AGENT_BUS_HOME");
-        std::env::remove_var("AGENT_BUS_DB");
+        match home { Some(v) => std::env::set_var("AGENT_BUS_HOME", v), None => std::env::remove_var("AGENT_BUS_HOME") }
+        match db { Some(v) => std::env::set_var("AGENT_BUS_DB", v), None => std::env::remove_var("AGENT_BUS_DB") }
         assert!(tmp.join(".mcp.json").exists(), ".mcp.json should be written");
         assert!(tmp.join("CLAUDE.local.md").exists(), "CLAUDE.local.md should be written");
         assert!(tmp.join(".claude").join("settings.local.json").exists(), "settings.local.json should be written");

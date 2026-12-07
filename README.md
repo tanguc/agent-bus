@@ -121,6 +121,10 @@ server silently falls back to a parent-scope identity and the session mis-regist
 | `send(to, body, type?, state?, task_id?)` | see addressing below; warns when an alias exists in several teams |
 | `poll()` | fetch new messages and advance the cursor; returns the active `team/alias` identity |
 | `peers(team?)` | the roster: my team (default), a named team, or everyone (`team:"*"`) |
+| `pool_join(name?)` | join this repo's pool; returns your name, role and the doorbells to arm |
+| `pool()` | pool members, roles, current master |
+| `pool_role(action, to?, note?)` | `take`, `give` or `release` the master role; only when the user asks |
+| `help(topic?)` | built-in manual (`pools`) |
 
 ### Addressing (`send` `to`)
 | `to` | meaning |
@@ -130,6 +134,24 @@ server silently falls back to a parent-scope identity and the session mis-regist
 | `"team:astrub"` | broadcast to everyone in team `astrub` |
 | `"all"` | broadcast to my team |
 | `"*"` | global broadcast (every team) |
+| `"pool:api"` / `"pool:*"` | one session / every other session of this repo (see Pools) |
+| `"ticket:7f3a"` | the single reply to a message that ended with a ticket line |
+
+## Pools: several sessions in one repo
+When two or more Claude Code sessions run in the same repo, they share one identity, so
+without pools they steal each other's mail and doorbell. A pool gives them a private
+channel, and lets you name one session the **master**: the only one that reads and
+answers the repo's external mail. The others are **workers** and only see the pool. A
+worker can still ask an external agent something; the answer comes back once, through a
+one-shot ticket.
+
+- each session joins with `pool_join`; its name comes from the session title (`/rename`)
+- you pick the master by telling a session "become master" or "give master to api"
+- every swap is announced in the pool, and the old master's external doorbell stops itself
+- with no master set, a repo behaves exactly as before
+
+Full manual, including every error and how to fix it: [docs/pools.md](docs/pools.md),
+also built in as `agent-bus help pools`.
 
 ## Teams / rosters
 A **team** is a logical namespace over one shared bus — same-team is the default scope,
