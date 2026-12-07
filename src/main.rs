@@ -2223,7 +2223,7 @@ fn cli_doctor(flags: &HashMap<String, String>) {
         } else if flags.contains_key("repair") {
             match refresh_bootstrap(&cwd, et, ea) {
                 Ok(_) => checks.push(json!({"check":"bootstrap","status":"warn",
-                    "note":"updated CLAUDE.local.md with the native doorbell workflow"})),
+                    "note":"updated the agent-bus block in CLAUDE.local.md (restart running sessions to load it)"})),
                 Err(e) => {
                     all_ok = false;
                     checks.push(json!({"check":"bootstrap","status":"fail",
@@ -2790,13 +2790,14 @@ fn wire_session_hook(repo: &str, team: &str, alias: &str) {
 
     let next = json!(starts);
     if root["hooks"]["SessionStart"] == next {
-        println!("• SessionStart hook already present in {}", path.display());
+        eprintln!("• SessionStart hook already present in {}", path.display());
         return;
     }
     root["hooks"]["SessionStart"] = next;
 
     fs::write(&path, serde_json::to_string_pretty(&root).unwrap() + "\n").ok();
-    println!("wired SessionStart hook in {}", path.display());
+    // stderr: doctor --repair --json must keep stdout pure json
+    eprintln!("wired SessionStart hook in {}", path.display());
 }
 
 // older installs put the block in CLAUDE.md, which for a tracked file leaks
