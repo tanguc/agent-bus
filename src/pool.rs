@@ -45,7 +45,8 @@ CREATE TABLE IF NOT EXISTS pool_tickets (
     created_at INTEGER,
     expires_at INTEGER,
     used_at    INTEGER,
-    msg_id     INTEGER
+    msg_id     INTEGER,
+    delivered_at INTEGER
 );
 ";
 
@@ -358,15 +359,19 @@ fn touch(conn: &Connection, pool: &str, sid: &str, role: &str) {
 }
 
 // ---------------------------------------------------------------- pool mailbox
-// ?1 pool, ?2 session id, ?3 cursor, ?4 repo team, ?5 repo alias. a session's mail is
-// pool messages for it, ticket replies already accepted for it, and replies still
-// waiting on one of its open tickets (an older sender can't ring the pool doorbell,
-// so the count has to see them before any poll sweeps them)
-const POOL_WHERE: &str = "((recipient_team=?1 AND (recipient_alias=?2 \
+// ?1 pool, ?2 session id, ?3 cursor. pool messages follow the cursor; a ticket reply
+// does not, because an older sender can file it under an id the session's cursor has
+// already passed. it is tracked on the ticket instead (msg_id, then delivered_at)
+const POOL_WHERE: &str = "((id > ?3 AND recipient_team=?1 AND (recipient_alias=?2 \
      OR (recipient_alias='*' AND sender_alias != ?2))) \
-     OR id IN (SELECT msg_id FROM pool_tickets WHERE pool=?1 AND session_id=?2 AND msg_id IS NOT NULL) \
-     OR (recipient_team=?4 AND recipient_alias IN \
-         (SELECT ?5 || '~t-' || id FROM pool_tickets WHERE pool=?1 AND session_id=?2 AND msg_id IS NULL)))";
+     OR id IN (SELECT msg_id FROM pool_tickets WHERE pool=?1 AND session_id=?2 \
+               AND msg_id IS NOT NULL AND delivered_at IS NULL))";
+
+// replies sitting on one of the session's open tickets, not yet swept. counted so
+// the doorbell rings for them (an older sender rings the wrong flag file).
+// ?1 pool, ?2 session id, ?4 repo team, ?5 repo alias
+const PENDING_TICKETS: &str = "(recipient_team=?4 AND recipient_alias IN \
+     (SELECT ?5 || '~t-' || id FROM pool_tickets WHERE pool=?1 AND session_id=?2 AND msg_id IS NULL))";
 
 fn cursor(conn: &Connection, pool: &str, sid: &str) -> i64 {
     conn.query_row("SELECT last_id FROM cursors WHERE team=?1 AND alias=?2", params![pool, sid], |r| r.get(0))
@@ -379,7 +384,7 @@ fn cursor(conn: &Connection, pool: &str, sid: &str) -> i64 {
 fn pool_unread(conn: &Connection, pool: &str, sid: &str) -> i64 {
     let (team, alias) = split_pool(pool);
     conn.query_row(
-        &format!("SELECT COUNT(*) FROM messages WHERE id > ?3 AND {}", POOL_WHERE),
+        &format!("SELECT COUNT(*) FROM messages WHERE {} OR {}", POOL_WHERE, PENDING_TICKETS),
         params![pool, sid, cursor(conn, pool, sid), team, alias],
         |r| r.get(0),
     )
@@ -506,15 +511,14 @@ fn announce(conn: &Connection, pool: &str, body: String) {
 
 fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value>> {
     sweep_tickets(conn, pool)?;
-    let (team, alias) = split_pool(pool);
     let last = cursor(conn, pool, sid);
     let mut stmt = conn.prepare(&format!(
         "SELECT id, task_id, sender_team, sender_alias, recipient_alias, type, state, body, created_at \
-         FROM messages WHERE id > ?3 AND {} ORDER BY id",
+         FROM messages WHERE {} ORDER BY id",
         POOL_WHERE
     ))?;
     let rows: Vec<(i64, String, String, String, String, String, String, String, i64)> = stmt
-        .query_map(params![pool, sid, last, team, alias], |r| {
+        .query_map(params![pool, sid, last], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -543,11 +547,19 @@ fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value
             "channel": if from_pool { "pool" } else { "ticket" },
         }));
     }
-    if let Some(m) = out.last() {
+    let top = out.iter().filter(|m| m["channel"] == "pool").filter_map(|m| m["id"].as_i64()).max();
+    if let Some(top) = top.filter(|t| *t > last) {
         conn.execute(
             "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
              ON CONFLICT(team, alias) DO UPDATE SET last_id=?3",
-            params![pool, sid, m["id"].as_i64().unwrap_or(last)],
+            params![pool, sid, top],
+        )?;
+    }
+    let now = now_ms();
+    for m in out.iter().filter(|m| m["channel"] == "ticket") {
+        conn.execute(
+            "UPDATE pool_tickets SET delivered_at=?3 WHERE pool=?1 AND msg_id=?2",
+            params![pool, m["id"].as_i64().unwrap_or(0), now],
         )?;
     }
     write_pool_flag(conn, pool, sid);
@@ -1425,6 +1437,23 @@ mod tests {
         assert_eq!(ext.len(), 2, "{:?}", ext);
         assert!(ext[0].contains("already been answered") && ext[0].ends_with("answer 2"));
         assert!(ext[1].contains("not issued to") && ext[1].ends_with("not mine"));
+
+        // a reply filed under an id the worker's cursor has already passed
+        as_sid(Some("w3"));
+        let s = send(&c, "repo", "old", &json!({"to": "infra/home", "body": "q2?"})).unwrap();
+        let addr2 = s["ticket"].as_str().unwrap().to_string();
+        as_sid(None);
+        let late = tool_send(&c, "infra", "home", &json!({"to": addr2, "body": "late answer"})).unwrap();
+        as_sid(Some("m3"));
+        send(&c, "repo", "old", &json!({"to": "pool:api", "body": "newer pool msg"})).unwrap();
+        // move the worker's cursor past the reply without a sweep, as an old binary did
+        c.execute("UPDATE cursors SET last_id=?3 WHERE team=?1 AND alias=?2",
+            params![pool_key("repo", "old"), "w3", late["id"].as_i64().unwrap() + 1]).unwrap();
+        assert!(session_unread(&c, "repo", "old", "w3") > 0);
+        as_sid(Some("w3"));
+        let p = poll(&c, "repo", "old").unwrap();
+        assert!(bodies(&p).contains(&"late answer".to_string()), "{}", p);
+        assert_eq!(session_unread(&c, "repo", "old", "w3"), 0);
 
         // nothing is forwarded twice
         as_sid(Some("w3"));

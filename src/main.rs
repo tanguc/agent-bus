@@ -134,6 +134,7 @@ fn migrate_schema(conn: &Connection) {
     );
     let _ = conn.execute("ALTER TABLE peers ADD COLUMN expires_at INTEGER", []);
     let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN msg_id INTEGER", []);
+    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN delivered_at INTEGER", []);
 }
 
 const GUEST_TEAM: &str = "tmp";
