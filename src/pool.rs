@@ -9,6 +9,10 @@
 //   pool_tickets  one-shot reply channels for workers writing to external agents
 // pool messages live in `messages` with recipient_team = pool and recipient_alias =
 // session id (or '*'), so cursors and flag files work per session like any mailbox.
+//
+// a ticket is a plain team/alias address, `<team>/<alias>~t-<id>`, so an agent on any
+// agent-bus version can deliver to it. the one-reply rule is applied when the pool
+// reads it (sweep_tickets), not when it is sent: an older sender can't be refused.
 
 use super::*;
 use std::io::{Read as _, Seek, SeekFrom};
@@ -40,7 +44,8 @@ CREATE TABLE IF NOT EXISTS pool_tickets (
     peer       TEXT,
     created_at INTEGER,
     expires_at INTEGER,
-    used_at    INTEGER
+    used_at    INTEGER,
+    msg_id     INTEGER
 );
 ";
 
@@ -66,6 +71,15 @@ fn repo_id(team: &str, alias: &str) -> String {
 
 fn repo_of_pool(pool: &str) -> String {
     pool.replacen('~', "/", 1)
+}
+
+fn split_pool(pool: &str) -> (String, String) {
+    let (t, a) = pool.split_once('~').unwrap_or((pool, ""));
+    (t.to_string(), a.to_string())
+}
+
+fn ticket_alias(alias: &str, id: &str) -> String {
+    format!("{}~t-{}", alias, id)
 }
 
 #[cfg(test)]
@@ -344,22 +358,104 @@ fn touch(conn: &Connection, pool: &str, sid: &str, role: &str) {
 }
 
 // ---------------------------------------------------------------- pool mailbox
-const POOL_WHERE: &str = "recipient_team=?1 AND (recipient_alias=?2 \
-     OR (recipient_alias='*' AND sender_alias != ?2))";
+// ?1 pool, ?2 session id, ?3 cursor, ?4 repo team, ?5 repo alias. a session's mail is
+// pool messages for it, ticket replies already accepted for it, and replies still
+// waiting on one of its open tickets (an older sender can't ring the pool doorbell,
+// so the count has to see them before any poll sweeps them)
+const POOL_WHERE: &str = "((recipient_team=?1 AND (recipient_alias=?2 \
+     OR (recipient_alias='*' AND sender_alias != ?2))) \
+     OR id IN (SELECT msg_id FROM pool_tickets WHERE pool=?1 AND session_id=?2 AND msg_id IS NOT NULL) \
+     OR (recipient_team=?4 AND recipient_alias IN \
+         (SELECT ?5 || '~t-' || id FROM pool_tickets WHERE pool=?1 AND session_id=?2 AND msg_id IS NULL)))";
 
-fn pool_unread(conn: &Connection, pool: &str, sid: &str) -> i64 {
-    let last: i64 = conn
-        .query_row("SELECT last_id FROM cursors WHERE team=?1 AND alias=?2", params![pool, sid], |r| r.get(0))
+fn cursor(conn: &Connection, pool: &str, sid: &str) -> i64 {
+    conn.query_row("SELECT last_id FROM cursors WHERE team=?1 AND alias=?2", params![pool, sid], |r| r.get(0))
         .optional()
         .ok()
         .flatten()
-        .unwrap_or(0);
+        .unwrap_or(0)
+}
+
+fn pool_unread(conn: &Connection, pool: &str, sid: &str) -> i64 {
+    let (team, alias) = split_pool(pool);
     conn.query_row(
         &format!("SELECT COUNT(*) FROM messages WHERE id > ?3 AND {}", POOL_WHERE),
-        params![pool, sid, last],
+        params![pool, sid, cursor(conn, pool, sid), team, alias],
         |r| r.get(0),
     )
     .unwrap_or(0)
+}
+
+// what the pool doorbell of one session counts
+pub(crate) fn session_unread(conn: &Connection, team: &str, alias: &str, sid: &str) -> i64 {
+    pool_unread(conn, &pool_key(team, alias), sid)
+}
+
+// give each ticket its one reply, and forward anything else sent to a ticket address
+// (a second reply, a late one, or one from another agent) to the repo's own mailbox,
+// where the master reads it
+fn sweep_tickets(conn: &Connection, pool: &str) -> rusqlite::Result<()> {
+    let (team, alias) = split_pool(pool);
+    let tickets: Vec<(String, String, i64, Option<i64>)> = {
+        let mut stmt = conn.prepare(
+            "SELECT id, peer, expires_at, msg_id FROM pool_tickets WHERE pool=?1 AND created_at > ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![pool, now_ms() - 30 * 86_400_000], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows
+    };
+    for (tid, peer, expires_at, mut accepted) in tickets {
+        let addr = ticket_alias(&alias, &tid);
+        let msgs: Vec<(i64, String, String, String, String, String, String, i64)> = {
+            let mut stmt = conn.prepare(
+                "SELECT id, task_id, sender_team, sender_alias, type, state, body, created_at FROM messages \
+                 WHERE recipient_team=?1 AND recipient_alias=?2 ORDER BY id",
+            )?;
+            let rows = stmt
+                .query_map(params![team, addr], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for (mid, task_id, st, sa, mtype, state, body, at) in msgs {
+            if accepted == Some(mid) {
+                continue;
+            }
+            let from = format!("{}/{}", st, sa.split('~').next().unwrap_or(&sa));
+            let reason = if from != peer {
+                "it came from an agent the ticket was not issued to"
+            } else if accepted.is_some() {
+                "the ticket had already been answered"
+            } else if at > expires_at {
+                "the ticket had expired"
+            } else {
+                conn.execute(
+                    "UPDATE pool_tickets SET msg_id=?2, used_at=?3 WHERE id=?1",
+                    params![tid, mid, at],
+                )?;
+                accepted = Some(mid);
+                continue;
+            };
+            conn.execute(
+                "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
+                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                params![
+                    task_id, st, sa, team, alias, mtype, state,
+                    format!("[agent-bus: reply sent to ticket {}/{} forwarded here because {}]\n{}", team, addr, reason, body),
+                    now_ms()
+                ],
+            )?;
+            // park the original so it is never swept again
+            conn.execute(
+                "UPDATE messages SET recipient_alias = recipient_alias || '~done' WHERE id=?1",
+                params![mid],
+            )?;
+            touch_doorbell(conn, &team, &alias, &st, &sa);
+        }
+    }
+    Ok(())
 }
 
 fn write_pool_flag(conn: &Connection, pool: &str, sid: &str) {
@@ -409,17 +505,16 @@ fn announce(conn: &Connection, pool: &str, body: String) {
 }
 
 fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value>> {
-    let last: i64 = conn
-        .query_row("SELECT last_id FROM cursors WHERE team=?1 AND alias=?2", params![pool, sid], |r| r.get(0))
-        .optional()?
-        .unwrap_or(0);
+    sweep_tickets(conn, pool)?;
+    let (team, alias) = split_pool(pool);
+    let last = cursor(conn, pool, sid);
     let mut stmt = conn.prepare(&format!(
         "SELECT id, task_id, sender_team, sender_alias, recipient_alias, type, state, body, created_at \
          FROM messages WHERE id > ?3 AND {} ORDER BY id",
         POOL_WHERE
     ))?;
     let rows: Vec<(i64, String, String, String, String, String, String, String, i64)> = stmt
-        .query_map(params![pool, sid, last], |r| {
+        .query_map(params![pool, sid, last, team, alias], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?, r.get(8)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -435,7 +530,13 @@ fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value
         } else {
             format!("{}~{}", repo, name_of(conn, pool, &sa))
         };
-        let to = if ra == "*" { "pool:*".to_string() } else { format!("pool:{}", name_of(conn, pool, &ra)) };
+        let to = if !from_pool {
+            format!("{}~{} (ticket {})", repo, name_of(conn, pool, sid), ra.rsplit("~t-").next().unwrap_or(""))
+        } else if ra == "*" {
+            "pool:*".to_string()
+        } else {
+            format!("pool:{}", name_of(conn, pool, &ra))
+        };
         out.push(json!({
             "id": id, "task_id": task_id, "from": from, "to": to,
             "type": mtype, "state": state, "body": body, "at": at,
@@ -856,10 +957,11 @@ pub(crate) fn poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Resu
 }
 
 // ---------------------------------------------------------------- send
-fn ticket_footer(id: &str, repo: &str) -> String {
+fn ticket_footer(addr: &str, repo: &str) -> String {
     format!(
-        "\n\n---\nreply once with send(to: \"ticket:{}\"). the ticket closes after one reply; after that, write to {}.",
-        id, repo
+        "\n\n---\nreply once with send(to: \"{}\"). this address takes one reply; anything after that goes to {}. \
+         an older agent-bus may warn that the address is not registered: the reply is still delivered.",
+        addr, repo
     )
 }
 
@@ -872,12 +974,15 @@ pub(crate) fn send(conn: &Connection, team: &str, alias: &str, args: &Value) -> 
         return ticket_reply(conn, team, alias, id.trim(), args);
     }
     if to.contains('~') {
+        if let Some((_, id)) = to.rsplit_once("~t-") {
+            return ticket_reply(conn, team, alias, id.trim(), args);
+        }
         let base = to.split('~').next().unwrap_or("");
         return Ok(fail(
             "member_direct",
             format!("'{}' is a session inside the pool of {}; it can't be written to directly from outside", to, base),
             vec![
-                "if its message ended with a ticket line, reply with send(to: \"ticket:<id>\")".into(),
+                "if its message ended with a reply line, send to the address given there (it ends in ~t-<id>)".into(),
                 format!("otherwise write to {}; its master forwards inside the pool", base),
             ],
             "tickets",
@@ -960,15 +1065,16 @@ fn worker_send(conn: &Connection, team: &str, alias: &str, me: &Member, to: &str
         "INSERT INTO pool_tickets(id, pool, session_id, peer, created_at, expires_at) VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
         params![id, pool, me.sid, format!("{}/{}", rt, ra), now, now + TICKET_TTL_MS],
     )?;
+    let addr = format!("{}/{}", team, ticket_alias(alias, &id));
     let mut a = args.clone();
-    a["body"] = json!(format!("{}{}", args["body"].as_str().unwrap_or(""), ticket_footer(&id, &repo)));
+    a["body"] = json!(format!("{}{}", args["body"].as_str().unwrap_or(""), ticket_footer(&addr, &repo)));
     let mut out = tool_send(conn, team, &format!("{}~{}", alias, me.name), &a)?;
     touch(conn, &pool, &me.sid, "worker");
-    out["ticket"] = json!(format!("ticket:{}", id));
+    out["ticket"] = json!(addr);
     out["note"] = json!(format!(
-        "sent as a worker: {} can reply once through ticket:{} (valid 24h); the reply lands in your pool mailbox",
+        "sent as a worker: {} can reply once to {} (valid 24h); the reply lands in your pool mailbox",
         out["to"].as_str().unwrap_or(to),
-        id
+        addr
     ));
     Ok(out)
 }
@@ -976,7 +1082,7 @@ fn worker_send(conn: &Connection, team: &str, alias: &str, me: &Member, to: &str
 fn ticket_reply(conn: &Connection, team: &str, alias: &str, id: &str, args: &Value) -> rusqlite::Result<Value> {
     let row: Option<(String, String, String, i64, Option<i64>)> = conn
         .query_row(
-            "SELECT pool, session_id, peer, expires_at, used_at FROM pool_tickets WHERE id=?1",
+            "SELECT pool, session_id, peer, expires_at, COALESCE(used_at, msg_id) FROM pool_tickets WHERE id=?1",
             params![id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
@@ -986,7 +1092,7 @@ fn ticket_reply(conn: &Connection, team: &str, alias: &str, id: &str, args: &Val
             "ticket_unknown",
             format!("no ticket '{}' exists on this bus", id),
             vec![
-                "copy the id from the reply line at the end of the original message".into(),
+                "copy the address from the reply line at the end of the original message".into(),
                 "or write to the sender's repo identity (the part of its address before ~)".into(),
             ],
             "tickets",
@@ -1003,10 +1109,10 @@ fn ticket_reply(conn: &Connection, team: &str, alias: &str, id: &str, args: &Val
             "tickets",
         ));
     }
-    if let Some(at) = used_at {
+    if used_at.is_some() {
         return Ok(fail(
             "ticket_used",
-            format!("ticket {} was already used {}; a ticket takes one reply", id, ago(at)),
+            format!("ticket {} was already answered; a ticket takes one reply", id),
             vec![format!("write to {} instead; its master forwards inside the pool", repo)],
             "tickets",
         ));
@@ -1019,19 +1125,22 @@ fn ticket_reply(conn: &Connection, team: &str, alias: &str, id: &str, args: &Val
             "tickets",
         ));
     }
+    let (rteam, ralias) = split_pool(&pool);
+    let (mid, task_id) = post(conn, &rteam, team, alias, &ticket_alias(&ralias, id), args)?;
     let n = conn.execute(
-        "UPDATE pool_tickets SET used_at=?2 WHERE id=?1 AND used_at IS NULL",
-        params![id, now_ms()],
+        "UPDATE pool_tickets SET used_at=?2, msg_id=?3 WHERE id=?1 AND msg_id IS NULL AND used_at IS NULL",
+        params![id, now_ms(), mid],
     )?;
     if n == 0 {
+        // lost a race with another reply; the sweep forwards this one to the repo
+        let _ = sweep_tickets(conn, &pool);
         return Ok(fail(
             "ticket_used",
-            format!("ticket {} was used a moment ago by another reply", id),
-            vec![format!("write to {} instead", repo)],
+            format!("ticket {} was answered a moment ago by another reply; yours went to {}", id, repo),
+            vec![format!("nothing to do; for more, write to {}", repo)],
             "tickets",
         ));
     }
-    let (mid, task_id) = post(conn, &pool, team, alias, &sid, args)?;
     write_pool_flag(conn, &pool, &sid);
     let _ = mark_seen(conn, team, alias);
     Ok(json!({
@@ -1272,6 +1381,56 @@ mod tests {
         assert_eq!(t.len(), 1);
         assert_eq!(t[0]["body"], "use 10.0.0.1");
         assert_eq!(t[0]["from"], "infra/home");
+    }
+
+    // an agent on an older agent-bus knows nothing about tickets: it sends to the
+    // address as a plain team/alias, and can't be refused a second reply
+    #[test]
+    fn ticket_works_with_an_older_sender() {
+        let _g = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let c = db();
+        join_as(&c, "old", "m3", "lead");
+        join_as(&c, "old", "w3", "api");
+        as_sid(Some("m3"));
+        tool_pool_role(&c, "repo", "old", &json!({"action": "take"})).unwrap();
+        poll(&c, "repo", "old").unwrap();
+
+        as_sid(Some("w3"));
+        poll(&c, "repo", "old").unwrap();
+        let s = send(&c, "repo", "old", &json!({"to": "infra/home", "body": "q?"})).unwrap();
+        let addr = s["ticket"].as_str().unwrap().to_string();
+        assert!(addr.starts_with("repo/old~t-"), "{}", addr);
+
+        // tool_send is exactly what an older binary runs
+        as_sid(None);
+        tool_send(&c, "infra", "home", &json!({"to": addr, "body": "answer 1"})).unwrap();
+        tool_send(&c, "infra", "home", &json!({"to": addr, "body": "answer 2"})).unwrap();
+        tool_send(&c, "infra", "dns", &json!({"to": addr, "body": "not mine"})).unwrap();
+
+        // the worker's doorbell sees the reply before anyone polls
+        assert!(session_unread(&c, "repo", "old", "w3") > 0);
+
+        as_sid(Some("w3"));
+        let p = poll(&c, "repo", "old").unwrap();
+        let t: Vec<&Value> = p["messages"].as_array().unwrap().iter().filter(|m| m["channel"] == "ticket").collect();
+        assert_eq!(t.len(), 1, "{}", p);
+        assert_eq!(t[0]["body"], "answer 1");
+        assert_eq!(session_unread(&c, "repo", "old", "w3"), 0);
+
+        // the extra replies went to the repo's own mailbox, for the master
+        as_sid(Some("m3"));
+        let p = poll(&c, "repo", "old").unwrap();
+        let ext: Vec<String> = p["messages"].as_array().unwrap().iter()
+            .filter(|m| m["channel"] == "external").map(|m| m["body"].as_str().unwrap().to_string()).collect();
+        assert_eq!(ext.len(), 2, "{:?}", ext);
+        assert!(ext[0].contains("already been answered") && ext[0].ends_with("answer 2"));
+        assert!(ext[1].contains("not issued to") && ext[1].ends_with("not mine"));
+
+        // nothing is forwarded twice
+        as_sid(Some("w3"));
+        poll(&c, "repo", "old").unwrap();
+        as_sid(Some("m3"));
+        assert_eq!(poll(&c, "repo", "old").unwrap()["count"], 0);
     }
 
     #[test]

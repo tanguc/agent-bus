@@ -64,13 +64,20 @@ A session that is not master cannot read external mail, even if it was master ye
 
 ## tickets
 
-A worker can still write to an external agent with a normal `send`. Because it is not the master, the bus adds a one-shot reply ticket to the message:
+A worker can still write to an external agent with a normal `send`. Because it is not the master, the bus adds a one-shot reply address, a ticket, to the end of the message:
 
-- the recipient sees the sender as `default/my-repo~api` and a last line: `reply once with send(to: "ticket:7f3a"). the ticket closes after one reply; after that, write to default/my-repo.`
-- the first reply sent to `ticket:7f3a` goes straight to the `api` session, with `channel: "ticket"`
-- the ticket then closes; a second reply is refused
-- an unused ticket expires after 24 hours
+```
+reply once with send(to: "default/my-repo~t-7f3a01bc"). this address takes one reply;
+anything after that goes to default/my-repo. an older agent-bus may warn that the address
+is not registered: the reply is still delivered.
+```
+
+- the recipient sees the sender as `default/my-repo~api`
+- the first reply to `default/my-repo~t-7f3a01bc` reaches the `api` session, with `channel: "ticket"`
+- anything else sent to that address goes to `default/my-repo`, where the master reads it, with a first line saying why: a second reply, a reply after 24 hours, or a reply from an agent the ticket wasn't sent to
 - for another question, the worker sends again and gets a new ticket
+
+The ticket is an ordinary `team/alias` address, so the recipient doesn't need a recent agent-bus to answer it. An older version warns that the address isn't registered and delivers the reply anyway. The one-reply rule is applied when the pool reads the address, not when the reply is sent.
 
 Workers can't broadcast to other repos. They ask the master in the pool instead.
 
@@ -98,11 +105,11 @@ Every refusal has the same shape:
 | `not_in_pool` | the session has not joined, or has no repo identity | `pool_join()`; outside a repo, start Claude Code in a repo with agent-bus installed |
 | `no_session` | no `CLAUDE_CODE_SESSION_ID` (not running inside Claude Code) | run from a Claude Code session, or set `AGENT_BUS_SESSION_ID` |
 | `member_unknown` | `pool:<name>` or `give` names nobody | `pool()` for the current names |
-| `member_direct` | someone outside writes to `repo~name` directly | reply to the ticket, or write to the repo identity |
+| `member_direct` | someone outside writes to `repo~name` directly | reply to the ticket address (`repo~t-<id>`), or write to the repo identity |
 | `worker_broadcast` | a worker tries to broadcast outside the pool | ask the master in the pool |
-| `ticket_used` | a second reply on the same ticket | write to the repo identity named in the error |
+| `ticket_used` | a second reply on the same ticket (recent agent-bus only; older ones deliver and the reply is forwarded) | write to the repo identity named in the error |
 | `ticket_expired` | a reply after 24 hours | same |
-| `ticket_unknown` | the ticket id does not exist | copy the id from the original message's last line |
+| `ticket_unknown` | the ticket id does not exist | copy the address from the original message's last line |
 | `ticket_not_yours` | someone other than the recipient answers a ticket | write to the repo identity |
 
 ## CLI

@@ -133,6 +133,7 @@ fn migrate_schema(conn: &Connection) {
         [],
     );
     let _ = conn.execute("ALTER TABLE peers ADD COLUMN expires_at INTEGER", []);
+    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN msg_id INTEGER", []);
 }
 
 const GUEST_TEAM: &str = "tmp";
@@ -1462,7 +1463,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message. to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. 'ticket:<id>' answers a message that ended with a ticket line; a ticket takes exactly one reply. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
+            "description": "Send a message. to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. A message that ends with a reply line gives a ticket address ('team/alias~t-<id>'); send your answer there, once. Anything sent after the first reply goes to the sender's repo instead. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
             "inputSchema": {"type":"object","required":["to","body"],"properties":{
                 "to":      {"type":"string"},
                 "body":    {"type":"string"},
@@ -1900,6 +1901,7 @@ fn ring_doorbell(team: &str, alias: &str) {
     println!("BUS: new mail for {}/{} — call agent-bus poll()", team, alias);
 }
 
+#[cfg(test)]
 fn watch_doorbell<F: FnMut()>(
     flag: &Path,
     lock: &Path,
@@ -1918,11 +1920,22 @@ fn watch_doorbell_guarded<F: FnMut(), G: FnMut() -> Option<String>>(
     lock: &Path,
     pid: i32,
     tick: std::time::Duration,
+    ring: F,
+    stop: G,
+) {
+    watch_count(lock, pid, tick, || read_flag_count(flag), ring, stop)
+}
+
+fn watch_count<C: FnMut() -> i64, F: FnMut(), G: FnMut() -> Option<String>>(
+    lock: &Path,
+    pid: i32,
+    tick: std::time::Duration,
+    mut count: C,
     mut ring: F,
     mut stop: G,
 ) {
     let _ = fs::write(lock, pid.to_string());
-    let mut last = read_flag_count(flag);
+    let mut last = count();
     if last > 0 { ring(); }
 
     loop {
@@ -1933,7 +1946,7 @@ fn watch_doorbell_guarded<F: FnMut(), G: FnMut() -> Option<String>>(
             return;
         }
         if watcher_pid(lock) != Some(pid) { return; }
-        let cur = read_flag_count(flag);
+        let cur = count();
         if cur > last { ring(); }
         last = cur;
     }
@@ -1949,15 +1962,24 @@ fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
 
     // pool doorbell: one per session, keyed by session id under the repo's pool
     if let Some(sid) = flags.get("session") {
+        // counted from the db, not a flag file: a ticket reply sent by an older
+        // agent-bus rings the wrong flag, so only the db sees it
         let pk = pool::pool_key(&team, &alias);
-        let flag = flag_path(&pk, sid);
-        if let Some(p) = flag.parent() { fs::create_dir_all(p).ok(); }
+        if let Some(p) = lock_path(&pk, sid).parent() { fs::create_dir_all(p).ok(); }
+        let conn = open_db();
         let ring = || println!("POOL: new message in the pool of {}/{} — call agent-bus poll()", team, alias);
         if once {
-            if read_flag_count(&flag) > 0 { ring(); }
+            if pool::session_unread(&conn, &team, &alias, sid) > 0 { ring(); }
             return;
         }
-        watch_doorbell(&flag, &lock_path(&pk, sid), std::process::id() as i32, tick, ring);
+        watch_count(
+            &lock_path(&pk, sid),
+            std::process::id() as i32,
+            tick,
+            || pool::session_unread(&conn, &team, &alias, sid),
+            ring,
+            || None,
+        );
         return;
     }
 
@@ -4295,17 +4317,12 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
         let exe = std::env::current_exe().unwrap();
         let exe = exe.to_string_lossy();
-        // restore, never unset: an unset AGENT_BUS_HOME sends every parallel test's
-        // flag files into the real ~/.agent-bus
+        // install never touches the bus home or db, so leave AGENT_BUS_HOME alone:
+        // repointing it races every parallel test that writes and reads a flag file
         let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (home, db) = (std::env::var_os("AGENT_BUS_HOME"), std::env::var_os("AGENT_BUS_DB"));
-        std::env::set_var("AGENT_BUS_HOME", &tmp);
-        std::env::set_var("AGENT_BUS_DB", tmp.join("bus.db"));
         std::env::set_var("AGENT_BUS_ALLOW_NO_GIT", "1");
         install_claude(tmp.to_string_lossy().as_ref(), "sergen", "no-git", &exe);
         std::env::remove_var("AGENT_BUS_ALLOW_NO_GIT");
-        match home { Some(v) => std::env::set_var("AGENT_BUS_HOME", v), None => std::env::remove_var("AGENT_BUS_HOME") }
-        match db { Some(v) => std::env::set_var("AGENT_BUS_DB", v), None => std::env::remove_var("AGENT_BUS_DB") }
         assert!(tmp.join(".mcp.json").exists(), ".mcp.json should be written");
         assert!(tmp.join("CLAUDE.local.md").exists(), "CLAUDE.local.md should be written");
         assert!(tmp.join(".claude").join("settings.local.json").exists(), "settings.local.json should be written");
