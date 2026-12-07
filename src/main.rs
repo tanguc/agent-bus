@@ -1574,6 +1574,7 @@ fn handle(conn: &Connection, team: &mut String, alias: &mut String, req: &Value)
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            pool::note_session(conn, team, alias);
             let out  = call_tool(conn, team, alias, name, &args);
             // successful guest claim rebinds this MCP process identity
             let is_guest_claim = name == "guest"
@@ -2910,37 +2911,58 @@ fn print_copilot(team: &str, alias: &str, exe: &str) {
     println!("Then call poll() at the start of each turn (Copilot has no background watcher).");
 }
 
+// a raw string keeps the indentation that nests the markdown lists
 fn bootstrap_block(team: &str, alias: &str) -> String {
-    format!(
-        "<!-- agent-bus-bootstrap -->\n\
-## agent-bus (cross-session coordination)\n\
-This repo has the `agent-bus` MCP server, identity `{team}/{alias}`. At session start:\n\
-1. Call `mcp__agent-bus__register` with a short capability card.\n\
-2. Call `mcp__agent-bus__poll` immediately to drain any backlog accumulated during the restart gap.\n\
-3. Arm a doorbell so inbound mail wakes you (native, self-healing — one watcher per\n\
-   identity, fires only on real new mail, survives nothing-to-do polls):\n\
-```\n\
-Monitor(persistent:true, timeout_ms:1800000, command: agent-bus doorbell --team {team} --as {alias})\n\
-```\n\
-   A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm\n\
-   the same Monitor once more. Never use CronCreate or ScheduleWakeup for this: cron\n\
-   start times drift by a few minutes on purpose, so do not delete and recreate jobs.\n\
-   The SessionStart hook runs doctor + `doorbell --once`, but never polls or marks\n\
-   mail read. It checks pending mail without replacing the persistent watcher.\n\
-4. On a `BUS:` ping, call `mcp__agent-bus__poll` and act on the messages.\n\
-5. Reply with `mcp__agent-bus__send` — to=\"alias\" (same team), \"team/alias\" (cross-team), or \"team:{team}\" (broadcast).\n\
-6. `mcp__agent-bus__peers` lists your team roster (team:\"*\" = everyone).\n\
-7. `mcp__agent-bus__peek` for read-only history; `mcp__agent-bus__tasks` for task rollup.\n\
-8. Agents join at any time, so your roster is always stale. Before concluding a peer\n\
-   does not exist, re-call `peers` with team:\"*\" — never answer from an earlier roster.\n\
-   If the user names a peer you have not seen, re-check first, then send anyway: mail to a\n\
-   not-yet-registered identity is delivered once that agent registers under it. A `send`\n\
-   reply carrying `recipient_registered: false` means the alias may be a typo — compare it\n\
-   against `known_peers` in the same reply before retrying.\n\
-<!-- /agent-bus-bootstrap -->",
-        team = team, alias = alias
-    )
+    BOOTSTRAP.replace("{team}", team).replace("{alias}", alias)
 }
+
+const BOOTSTRAP: &str = r#"<!-- agent-bus-bootstrap -->
+## agent-bus (cross-session coordination)
+This repo has the `agent-bus` MCP server, identity `{team}/{alias}`. Several Claude sessions
+can run in this repo (or its worktrees) at once: they share that identity through a pool.
+At session start:
+1. Call `mcp__agent-bus__register` with a short capability card.
+2. Call `mcp__agent-bus__pool_join`. It returns your name in the pool, your role and the
+   exact doorbell commands to arm:
+   - master: you handle the repo's external mail. Two doorbells: external and pool.
+   - worker: another session is master. You only see the pool. One doorbell.
+   - unassigned: no master is set and the repo works as before pools. Arm the pool
+     doorbell, and the external one unless another session here already runs it.
+3. Call `mcp__agent-bus__poll` to drain any backlog accumulated during the restart gap.
+4. Arm each doorbell command `pool_join` returned, one Monitor each:
+   ```
+   Monitor(persistent:true, timeout_ms:1800000, command: <doorbell command from pool_join>)
+   ```
+   If `pool_join` fails with `no_session`, arm the external doorbell instead:
+   `agent-bus doorbell --team {team} --as {alias}`.
+   A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm
+   the same Monitor once more. Never use CronCreate or ScheduleWakeup for this: cron
+   start times drift by a few minutes on purpose, so do not delete and recreate jobs.
+   The SessionStart hook runs doctor + `doorbell --once`, but never polls or marks
+   mail read. It checks pending mail without replacing the persistent watcher.
+5. On a `BUS:` or `POOL:` ping, call `mcp__agent-bus__poll` and act on the messages. Each
+   message has a channel: external (repo mail), pool (another session here) or ticket
+   (the one reply to a question you sent as a worker).
+6. Never call `mcp__agent-bus__pool_role` unless the user explicitly asks for it in this
+   session ("become master", "give master to api"). Never pick a master yourself.
+7. If `poll` returns `role_changed`, your role just changed: follow its `next` list. Every
+   refusal carries `why`, `next` and `read`: do what `next` says, or call
+   `mcp__agent-bus__help` for the manual.
+8. Send with `mcp__agent-bus__send`: to="alias" (same team), "team/alias" (cross-team),
+   "team:{team}" (broadcast), "pool:<name>" or "pool:*" (sessions of this repo). A message
+   that ends with a reply line gives a ticket address (`team/alias~t-<id>`): answer there,
+   once. As a worker, your external sends get such a line and the reply comes back to you.
+9. After the user renames this session, call `pool_join` again so the pool sees the name.
+10. `mcp__agent-bus__pool` lists the sessions here and their roles; `mcp__agent-bus__peers`
+    your team roster (team:"*" = everyone); `mcp__agent-bus__peek` read-only history;
+    `mcp__agent-bus__tasks` task rollup.
+11. Agents join at any time, so your roster is always stale. Before concluding a peer
+    does not exist, re-call `peers` with team:"*", never answer from an earlier roster.
+    If the user names a peer you have not seen, re-check first, then send anyway: mail to
+    a not-yet-registered identity is delivered once that agent registers under it. A
+    `send` reply carrying `recipient_registered: false` means the alias may be a typo:
+    compare it against `known_peers` in the same reply before retrying.
+<!-- /agent-bus-bootstrap -->"#;
 
 // ---------------------------------------------------------------- arg parsing
 // positionals used to be silently discarded, so `unregister foo --team t` dropped

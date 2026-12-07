@@ -7,6 +7,8 @@
 //   pool_members  one row per Claude session (CLAUDE_CODE_SESSION_ID), with its name
 //   pool_master   who is master, plus an epoch bumped on every change
 //   pool_tickets  one-shot reply channels for workers writing to external agents
+//   pool_seen     sessions that use the repo identity but never joined, so pool() can
+//                 list everything running in the repo
 // pool messages live in `messages` with recipient_team = pool and recipient_alias =
 // session id (or '*'), so cursors and flag files work per session like any mailbox.
 //
@@ -36,6 +38,13 @@ CREATE TABLE IF NOT EXISTS pool_master (
     via        TEXT,
     note       TEXT,
     prev       TEXT
+);
+CREATE TABLE IF NOT EXISTS pool_seen (
+    pool       TEXT,
+    session_id TEXT,
+    name       TEXT,
+    last_seen  INTEGER,
+    PRIMARY KEY(pool, session_id)
 );
 CREATE TABLE IF NOT EXISTS pool_tickets (
     id         TEXT PRIMARY KEY,
@@ -344,6 +353,7 @@ fn expire_members(conn: &Connection, pool: &str) {
         .filter(|m| m.last_seen < cutoff && m.sid != keep)
         .map(|m| m.sid)
         .collect();
+    let _ = conn.execute("DELETE FROM pool_seen WHERE pool=?1 AND last_seen < ?2", params![pool, cutoff]);
     for sid in gone {
         let _ = conn.execute("DELETE FROM pool_members WHERE pool=?1 AND session_id=?2", params![pool, sid]);
         let _ = conn.execute("DELETE FROM cursors WHERE team=?1 AND alias=?2", params![pool, sid]);
@@ -618,7 +628,7 @@ fn unique_name(conn: &Connection, pool: &str, sid: &str, base: &str) -> String {
 
 fn member_list(conn: &Connection, pool: &str, me: Option<&str>) -> Vec<Value> {
     let msid = master_sid(conn, pool);
-    members(conn, pool)
+    let mut out: Vec<Value> = members(conn, pool)
         .into_iter()
         .map(|m| {
             let role = match &msid {
@@ -633,7 +643,45 @@ fn member_list(conn: &Connection, pool: &str, me: Option<&str>) -> Vec<Value> {
                 "you": Some(m.sid.as_str()) == me,
             })
         })
-        .collect()
+        .collect();
+    // sessions on this repo identity that never called pool_join: no rank, and the
+    // only way the others learn they exist
+    if let Ok(mut stmt) = conn.prepare("SELECT session_id, name, last_seen FROM pool_seen WHERE pool=?1 ORDER BY name") {
+        let rows = stmt.query_map(params![pool], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)));
+        if let Ok(rows) = rows {
+            for (sid, name, seen) in rows.flatten() {
+                out.push(json!({"name": name, "role": "not joined", "last_seen": seen, "you": Some(sid.as_str()) == me}));
+            }
+        }
+    }
+    out
+}
+
+// called on every MCP tool call: remember a session that uses this repo identity
+// without having joined the pool. the name is resolved once, on first sight
+pub(crate) fn note_session(conn: &Connection, team: &str, alias: &str) {
+    let Some(sid) = session_id() else { return };
+    if !durable(team, alias) {
+        return;
+    }
+    let pool = pool_key(team, alias);
+    if member(conn, &pool, &sid).is_some() {
+        return;
+    }
+    let now = now_ms();
+    let n = conn
+        .execute("UPDATE pool_seen SET last_seen=?3 WHERE pool=?1 AND session_id=?2", params![pool, sid, now])
+        .unwrap_or(0);
+    if n == 0 {
+        let name = session_title(&sid)
+            .map(|t| normalize_name(&t))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("s-{}", short(&sid, 8)));
+        let _ = conn.execute(
+            "INSERT OR IGNORE INTO pool_seen(pool, session_id, name, last_seen) VALUES(?1, ?2, ?3, ?4)",
+            params![pool, sid, name, now],
+        );
+    }
 }
 
 fn role_guide(conn: &Connection, team: &str, alias: &str, sid: &str, role: &str) -> (Vec<String>, Vec<String>) {
@@ -700,6 +748,7 @@ pub(crate) fn tool_pool_join(conn: &Connection, team: &str, alias: &str, args: &
          ON CONFLICT(pool, session_id) DO UPDATE SET name=?3, pinned=?4, last_seen=?5",
         params![pool, sid, name, pinned as i64, now],
     )?;
+    conn.execute("DELETE FROM pool_seen WHERE pool=?1 AND session_id=?2", params![pool, sid])?;
     if existing.is_none() {
         // a new session starts at the head of the pool, not at its whole history
         conn.execute(
@@ -1460,6 +1509,26 @@ mod tests {
         poll(&c, "repo", "old").unwrap();
         as_sid(Some("m3"));
         assert_eq!(poll(&c, "repo", "old").unwrap()["count"], 0);
+    }
+
+    #[test]
+    fn sessions_that_never_joined_are_listed() {
+        let c = db();
+        join_as(&c, "seen", "j1", "lead");
+        as_sid(Some("lurker-1234"));
+        note_session(&c, "repo", "seen");
+        note_session(&c, "repo", "seen");
+        let v = tool_pool(&c, "repo", "seen").unwrap();
+        let ms = v["members"].as_array().unwrap();
+        assert_eq!(ms.len(), 2, "{}", v);
+        assert_eq!(ms[1]["name"], "s-lurker12");
+        assert_eq!(ms[1]["role"], "not joined");
+        assert_eq!(ms[1]["you"], true);
+        // joining moves it out of the not-joined list
+        tool_pool_join(&c, "repo", "seen", &json!({"name": "late"})).unwrap();
+        let v = tool_pool(&c, "repo", "seen").unwrap();
+        let names: Vec<&str> = v["members"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["late", "lead"]);
     }
 
     #[test]

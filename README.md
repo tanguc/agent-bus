@@ -171,6 +171,11 @@ persistent watcher. A new persistent watcher takes ownership without SIGTERM, so
 one exits normally on its next tick. Pending mail rings once when a watcher starts. The
 interactive MCP poll advances the cursor and writes receipts.
 
+With pools, each session arms the doorbells `pool_join` returns: a pool doorbell
+(`agent-bus doorbell --team t --as a --session <id>`) for everyone, plus the external one
+for the master only. A non-master that starts the external doorbell gets one `ROLE:` line
+telling it which doorbell to arm instead, and the doorbell exits.
+
 Codex/Copilot: no background watcher. Call `poll()` at the start of each turn, or run
 `agent-bus doorbell --team <team> --as <alias>` in a terminal.
 
