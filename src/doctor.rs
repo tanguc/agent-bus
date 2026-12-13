@@ -6,8 +6,9 @@ use std::collections::HashMap;
 use crate::identity::{GUEST_TEAM, discover_identity, is_agentbus_repo, mcp_identity, peer_exists, team_row_exists};
 use crate::db::{db_path, now_ms, open_db};
 use std::fs;
-use crate::{BLOCK_START, add_git_excludes, bootstrap_is_canonical, global_hook_present, hygiene, is_git_ignored, is_git_tracked, plural, refresh_bootstrap, release, session_hook_is_canonical, session_hook_polls, wake, wire_session_hook, write_mcp_config};
+use crate::{hygiene, plural, release, wake};
 use crate::mailbox::unread_count;
+use crate::install::{BLOCK_START, add_git_excludes, bootstrap_is_canonical, global_hook_present, is_git_ignored, is_git_tracked, refresh_bootstrap, session_hook_is_canonical, session_hook_polls, wire_session_hook, write_mcp_config};
 
 pub(crate) fn cli_doctor(flags: &HashMap<String, String>) {
     let cwd = std::env::current_dir().unwrap_or_default();

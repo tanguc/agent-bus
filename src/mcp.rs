@@ -212,20 +212,20 @@ mod tests {
         std::fs::write(&path, format!("# notes above\nkeep me\n\n{}\n## notes below\nidentity `wrong/one` in a note\n", old.trim_end())).unwrap();
 
         assert_eq!(crate::identity::discover_identity(&dir), Some(("astrub".into(), "client".into())));
-        assert!(!crate::bootstrap_is_canonical(&dir, "astrub", "client"));
-        assert!(crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());
-        assert!(crate::bootstrap_is_canonical(&dir, "astrub", "client"));
+        assert!(!crate::install::bootstrap_is_canonical(&dir, "astrub", "client"));
+        assert!(crate::install::refresh_bootstrap(&dir, "astrub", "client").unwrap());
+        assert!(crate::install::bootstrap_is_canonical(&dir, "astrub", "client"));
 
         let now = std::fs::read_to_string(&path).unwrap();
         assert!(now.starts_with("# notes above\nkeep me\n"));
         assert!(now.ends_with("## notes below\nidentity `wrong/one` in a note\n"));
         assert!(!now.contains("Monitor("));
-        assert_eq!(now.matches(crate::BLOCK_START).count(), 1);
+        assert_eq!(now.matches(crate::install::BLOCK_START).count(), 1);
         assert!(now.contains("run /mcp"));
         assert_eq!(crate::identity::discover_identity(&dir), Some(("astrub".into(), "client".into())));
-        let block = crate::bootstrap_block("astrub", "client");
+        let block = crate::install::bootstrap_block("astrub", "client");
         assert!(block.split_whitespace().count() < 50, "pointer is {} words", block.split_whitespace().count());
-        assert!(!crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());
+        assert!(!crate::install::refresh_bootstrap(&dir, "astrub", "client").unwrap());
         std::fs::remove_dir_all(&dir).ok();
     }
 

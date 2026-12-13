@@ -410,6 +410,7 @@ pub(crate) fn cli_wake(flags: &HashMap<String, String>, pos: &[String]) {
 mod tests {
     use super::*;
     use crate::db::short_id;
+    use crate::install::{session_hook_is_canonical, wire_session_hook};
 
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("ab-wake-{}", short_id()));

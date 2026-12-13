@@ -6,9 +6,9 @@ use serde_json::{Value, json};
 use crate::db::{flag_path, now_ms, short_id};
 use std::fs;
 use std::path::Path;
-use crate::BLOCK_START;
 use std::collections::HashMap;
 use crate::mailbox::unread_count;
+use crate::install::BLOCK_START;
 
 pub(crate) fn team_env() -> String {
     std::env::var("AGENT_BUS_TEAM").unwrap_or_else(|_| "default".into())
@@ -522,8 +522,8 @@ mod tests {
     use super::*;
     use crate::db::mem;
     use crate::mailbox::{tool_poll, tool_prune, tool_send};
-    use crate::BLOCK_END;
     use crate::mcp_server::call_tool;
+    use crate::install::BLOCK_END;
 
     #[test]
     fn peers_roster_scoping() {
