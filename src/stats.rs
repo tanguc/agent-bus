@@ -3,6 +3,7 @@
 // bus as it is now, so --since does not hide an old open task
 use super::*;
 use std::collections::BTreeMap;
+use crate::db::{db_path, now_ms, open_db};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -414,6 +415,7 @@ pub(crate) fn cli_stats(flags: &HashMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::init_schema;
 
     fn fixture() -> Connection {
         let c = Connection::open_in_memory().unwrap();

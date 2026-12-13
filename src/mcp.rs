@@ -178,7 +178,7 @@ mod tests {
 
     fn serve_line(line: &str) -> Option<Value> {
         let c = rusqlite::Connection::open_in_memory().unwrap();
-        crate::init_schema(&c).unwrap();
+        crate::db::init_schema(&c).unwrap();
         let (mut team, mut alias) = ("astrub".to_string(), "client".to_string());
         respond(line, |req| crate::handle(&c, &mut team, &mut alias, req))
     }
@@ -205,7 +205,7 @@ mod tests {
     // lives here rather than in main.rs tests: the pointer replaced the long block
     #[test]
     fn old_long_bootstrap_is_drift_and_repair_keeps_notes_and_identity() {
-        let dir = std::env::temp_dir().join(format!("ab-ptr-{}", crate::short_id()));
+        let dir = std::env::temp_dir().join(format!("ab-ptr-{}", crate::db::short_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("CLAUDE.local.md");
         let old = include_str!("../tests/fixtures/bootstrap-0.2.21.md");

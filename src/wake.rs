@@ -7,6 +7,7 @@
 
 use super::*;
 use std::io::Read as _;
+use crate::db::{bus_home, now_ms, open_db};
 
 const TICK_MS: u64 = 2000;
 // session ids remembered per Claude process: /clear starts a new one while the MCP
@@ -405,6 +406,7 @@ pub(crate) fn cli_wake(flags: &HashMap<String, String>, pos: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::short_id;
 
     fn tmp() -> PathBuf {
         let d = std::env::temp_dir().join(format!("ab-wake-{}", short_id()));

@@ -37,12 +37,12 @@ pub(crate) fn enabled() -> bool {
 
 #[cfg(not(test))]
 fn dir() -> PathBuf {
-    crate::bus_home()
+    crate::db::bus_home()
 }
 
 #[cfg(test)]
 fn dir() -> PathBuf {
-    TEST_DIR.with(|d| d.borrow().clone()).unwrap_or_else(crate::bus_home)
+    TEST_DIR.with(|d| d.borrow().clone()).unwrap_or_else(crate::db::bus_home)
 }
 
 pub(crate) fn path() -> PathBuf {
@@ -85,7 +85,7 @@ pub(crate) fn event(kind: &str, fields: Value) {
     if !enabled() {
         return;
     }
-    let mut line = json!({"ts": crate::now_ms(), "pid": std::process::id(), "event": kind});
+    let mut line = json!({"ts": crate::db::now_ms(), "pid": std::process::id(), "event": kind});
     if let (Some(dst), Some(src)) = (line.as_object_mut(), fields.as_object()) {
         for (k, v) in src {
             dst.insert(k.clone(), v.clone());
@@ -183,7 +183,7 @@ mod tests {
     use super::*;
 
     fn log_to_temp() -> PathBuf {
-        let home = std::env::temp_dir().join(format!("ab-log-{}-{}", std::process::id(), crate::short_id()));
+        let home = std::env::temp_dir().join(format!("ab-log-{}-{}", std::process::id(), crate::db::short_id()));
         TEST_DIR.with(|d| *d.borrow_mut() = Some(home.clone()));
         home
     }
@@ -223,7 +223,7 @@ mod tests {
     fn send_and_poll_never_log_bodies() {
         let home = log_to_temp();
         let c = Connection::open_in_memory().unwrap();
-        crate::init_schema(&c).unwrap();
+        crate::db::init_schema(&c).unwrap();
         crate::tool_register(&c, "t", "a", &json!({})).unwrap();
         crate::tool_register(&c, "t", "b", &json!({})).unwrap();
         crate::call_tool(&c, "t", "a", "send", &json!({"to": "b", "body": "secret-body-text"}));

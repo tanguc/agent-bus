@@ -18,6 +18,7 @@
 
 use super::*;
 use std::io::{Read as _, Seek, SeekFrom};
+use crate::db::{flag_path, home_dir, inbox_dir, now_ms, short_id};
 
 pub(crate) const POOL_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pool_members (
@@ -1261,6 +1262,7 @@ pub(crate) fn tool_help(args: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::init_schema;
 
     fn db() -> Connection {
         use std::sync::Once;

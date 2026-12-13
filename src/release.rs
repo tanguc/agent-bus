@@ -6,6 +6,7 @@
 // manual: docs/release.md (`agent-bus help release`)
 
 use super::*;
+use crate::db::{db_path, home_dir, init_schema, now_ms, open_db};
 
 // migration v3 (main.rs MIGRATIONS). additive: binaries that don't know them ignore them
 pub(crate) const RELEASE_SCHEMA: &str = "
@@ -557,6 +558,7 @@ pub(crate) fn min_version_check(conn: &Connection, mine: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::short_id;
 
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();

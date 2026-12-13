@@ -1,6 +1,7 @@
 // data hygiene: what a send may contain, which task states are finished, and
 // cleanup of leftover files in the inbox dir. nothing here deletes message rows.
 use super::*;
+use crate::db::{inbox_dir, open_db};
 
 // message types and lifecycle states a send may carry. the mcp schema documents
 // task|status|message and submitted|working|completed|failed|info; the rest are words
@@ -392,6 +393,7 @@ pub(crate) fn cli_clean(flags: &HashMap<String, String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::{bus_home, db_path, home_dir, init_schema, now_ms, refuse_real_home, short_id};
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ab-hyg-{}-{}-{}", tag, std::process::id(), short_id()));
