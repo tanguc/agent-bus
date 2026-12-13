@@ -2827,8 +2827,9 @@ fn add_git_excludes(target: &Path) {
 
     match fs::write(&excl, out) {
         Ok(()) => {
-            println!("excluded agent config via {}", excl.display());
-            if pruned_any { println!("      dropped the stale {} exclude — that file is yours", legacy); }
+            // stderr: doctor --repair --json must keep stdout pure json
+            eprintln!("excluded agent config via {}", excl.display());
+            if pruned_any { eprintln!("      dropped the stale {} exclude — that file is yours", legacy); }
         }
         Err(e) => eprintln!("warning: could not write {}: {}", excl.display(), e),
     }

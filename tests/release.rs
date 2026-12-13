@@ -127,3 +127,22 @@ fn serve_runs_with_the_dev_escape_hatch_and_clears_its_proc_row() {
     assert_eq!(left, 0);
     fs::remove_dir_all(home).ok();
 }
+
+#[test]
+fn doctor_repair_json_keeps_stdout_pure_json() {
+    let home = scratch("repair");
+    let r = home.join("repo");
+    fs::create_dir_all(&r).unwrap();
+    assert!(Command::new("git").args(["init", "-q"]).current_dir(&r).status().unwrap().success());
+    let o = run(&home, &r, &["doctor", "--team", "t", "--as", "me", "--repair", "--json"]);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{}: {}", e, out));
+    assert!(v["checks"].is_array());
+    assert!(r.join(".mcp.json").exists());
+    let excl = fs::read_to_string(r.join(".git").join("info").join("exclude")).unwrap();
+    assert!(excl.contains(".mcp.json"));
+    // the repaired config names the installed binary, never this build dir
+    let mcp = fs::read_to_string(r.join(".mcp.json")).unwrap();
+    assert!(!mcp.contains("/target/"), "{}", mcp);
+    fs::remove_dir_all(home).ok();
+}
