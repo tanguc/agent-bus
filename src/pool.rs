@@ -1258,7 +1258,7 @@ mod tests {
             std::env::set_var("AGENT_BUS_HOME", d);
         });
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         tool_register(&c, "repo", "app", &json!({})).unwrap();
         tool_register(&c, "infra", "home", &json!({})).unwrap();
         tool_register(&c, "infra", "dns", &json!({})).unwrap();

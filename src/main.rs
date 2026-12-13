@@ -30,6 +30,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod pool;
+#[cfg(test)]
+mod delivery_tests;
 
 // tests that repoint AGENT_BUS_HOME, or read back files under it, hold this lock
 #[cfg(test)]
@@ -120,21 +122,66 @@ fn short_id() -> String {
 }
 
 // ---------------------------------------------------------------- storage
-fn init_schema(conn: &Connection) {
-    conn.execute_batch(SCHEMA).expect("init schema");
-    conn.execute_batch(pool::POOL_SCHEMA).expect("init pool schema");
-    migrate_schema(conn);
+// schema history is PRAGMA user_version: step N of MIGRATIONS brings the db to version N+1.
+// init_schema applies the missing steps in one IMMEDIATE transaction and writes nothing
+// once the db is current. to add tables (procs, meta, ...) append a new step at the end;
+// never edit or reorder a shipped one. keep steps additive: binaries up to 0.2.21 ignore
+// user_version and run their own CREATE IF NOT EXISTS batch on every open of the same db
+type Migration = fn(&Connection) -> rusqlite::Result<()>;
+const MIGRATIONS: &[Migration] = &[migrate_baseline, migrate_indexes];
+
+// v1: the shape 0.2.21 built on every open. idempotent, so it also lifts any older db
+// (pre-teams, pre-guests, pre-pools) that never had a user_version
+fn migrate_baseline(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(pool::POOL_SCHEMA)?;
+    add_column(conn, "peers", "ephemeral", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "peers", "expires_at", "INTEGER")?;
+    add_column(conn, "pool_tickets", "msg_id", "INTEGER")?;
+    add_column(conn, "pool_tickets", "delivered_at", "INTEGER")?;
+    Ok(())
 }
 
-// additive columns for guest identities; ignore if already present
-fn migrate_schema(conn: &Connection) {
-    let _ = conn.execute(
-        "ALTER TABLE peers ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE peers ADD COLUMN expires_at INTEGER", []);
-    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN msg_id INTEGER", []);
-    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN delivered_at INTEGER", []);
+// v2: indexes for the mailbox, pool doorbell, ticket sweep and task rollup queries,
+// which otherwise scan all of messages (kept forever) on every poll and doorbell tick
+fn migrate_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_team, recipient_alias, id);
+         CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
+         CREATE INDEX IF NOT EXISTS idx_pool_tickets_session ON pool_tickets(pool, session_id);",
+    )
+}
+
+fn add_column(conn: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {
+    let has = conn
+        .prepare(&format!("SELECT 1 FROM pragma_table_info('{}') WHERE name=?1", table))?
+        .exists(params![col])?;
+    if !has {
+        conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, decl), [])?;
+    }
+    Ok(())
+}
+
+fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
+
+fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let target = MIGRATIONS.len() as i64;
+    // a newer binary may have migrated further; its steps are additive, so carry on
+    if schema_version(conn)? >= target {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // re-read under the lock: another process may have migrated while we waited
+    let from = schema_version(&tx)?;
+    for step in MIGRATIONS.iter().skip(from.max(0) as usize) {
+        step(&tx)?;
+    }
+    if from < target {
+        tx.pragma_update(None, "user_version", target)?;
+    }
+    tx.commit()
 }
 
 const GUEST_TEAM: &str = "tmp";
@@ -319,10 +366,20 @@ fn tool_guest(
 fn open_db() -> Connection {
     fs::create_dir_all(bus_home()).ok();
     fs::create_dir_all(inbox_dir()).ok();
-    let conn = Connection::open(db_path()).expect("open bus.db");
+    match open_db_at(&db_path()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("agent-bus: cannot open {}: {}", db_path().display(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn open_db_at(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").ok();
-    init_schema(&conn);
-    conn
+    init_schema(&conn)?;
+    Ok(conn)
 }
 
 // touch presence only — never create the peer. inserting here conjured card-less ghost
@@ -3163,7 +3220,7 @@ mod tests {
             std::env::set_var("AGENT_BUS_HOME", d);
         });
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         c
     }
 
