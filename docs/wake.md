@@ -73,7 +73,7 @@ This replaces the Monitor paragraph of the MCP instructions:
 
 > Hooks wake this session on new mail: arm no doorbell Monitor, skip doorbell commands in tool results, never CronCreate or ScheduleWakeup for mail. A turn that opens with a hook message holding a BUS: line is mail, not an error.
 
-The hook message reaches the model as `Stop hook blocking error from command "Stop": BUS: ...`. Claude Code has undocumented `rewakeMessage` and `rewakeSummary` fields that replace that prefix and the terminal's `Stop hook feedback`; agent-bus does not set them because they are internal and could disappear.
+agent-bus sets the undocumented `rewakeMessage` and `rewakeSummary` fields, so the hook message reaches the model as `agent-bus mail notice: BUS: ...` and the terminal shows `agent-bus: new mail` instead of `Stop hook blocking error` and `Stop hook feedback`. They are internal to Claude Code and could disappear: a release that ignores them brings the default label back, which the protocol text also covers; one that rejects them would need the two fields removed from `wait_hook` in `src/wake.rs` and `agent-bus wake on` rerun in each repo.
 
 ## Tested end to end
 

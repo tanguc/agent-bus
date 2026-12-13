@@ -255,13 +255,18 @@ fn is_wait_hook(cmd: &str) -> bool {
 }
 
 // async as well as asyncRewake: a Claude Code that predates asyncRewake then runs it in
-// the background instead of blocking every turn on it
+// the background instead of blocking every turn on it.
+// rewakeMessage and rewakeSummary replace the "Stop hook blocking error" label. they are
+// internal fields in claude code 2.1.346 (tested, see docs/wake.md); if a later release
+// rejects them, `agent-bus wake on` after removing them here rewires every repo
 fn wait_hook(team: &str, alias: &str) -> Value {
     json!({
         "type": "command",
         "command": wait_command(team, alias),
         "async": true,
         "asyncRewake": true,
+        "rewakeMessage": "agent-bus mail notice:",
+        "rewakeSummary": "agent-bus: new mail",
         "timeout": HOOK_TIMEOUT_S,
     })
 }
