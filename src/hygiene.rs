@@ -3,6 +3,7 @@
 use super::*;
 use crate::db::{inbox_dir, open_db};
 use crate::identity::peer_exists;
+use crate::doorbell::watcher_pid;
 
 // message types and lifecycle states a send may carry. the mcp schema documents
 // task|status|message and submitted|working|completed|failed|info; the rest are words
