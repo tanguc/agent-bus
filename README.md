@@ -148,6 +148,8 @@ Monitor(persistent:true, timeout_ms:1800000, command: agent-bus doorbell --team 
 
 A Monitor stops after 30 minutes at most. When its expiry notice arrives, poll once and arm it again. The SessionStart hook runs `doorbell --once` but never polls. Codex and Copilot have no background watcher: call `poll()` at the start of each turn. Details and the reasoning behind the rules: [docs/doorbell.md](docs/doorbell.md).
 
+In Claude Code you can skip the Monitor entirely: `agent-bus wake on` in a repo adds `asyncRewake` hooks that run `agent-bus wait` at session start and after every turn. It covers external mail and the pool, and Claude Code starts a turn when mail arrives, even in an idle session. Nothing to arm or re-arm, and `/goal` is not held up by a running Monitor. See [docs/wake.md](docs/wake.md).
+
 ## Config drift
 
 `.mcp.json` is machine-local and git-excluded. If it goes missing (a `git clean`, a reclone), the MCP server falls back to a parent-scope identity and the session registers under the wrong name. The per-repo SessionStart hook runs `agent-bus doctor --quiet` to catch this, and `agent-bus doctor --repair` fixes it. `install-hook` adds the same check globally, so it still works after a wiped `.claude/`.

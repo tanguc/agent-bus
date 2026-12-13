@@ -25,7 +25,7 @@ A session joins with the `pool_join` tool (or `agent-bus pool join`). It gets:
 
 - **a name**. Rename the session in Claude Code (`/rename`) and the name follows: `Fix login bug` becomes `fix-login-bug`. Without a title the name is a short id such as `s-0c64f0f4`. `pool_join(name: "api")` sets a fixed name instead. If two sessions end up with the same name, the second gets a suffix (`api-3f2a`).
 - **its role**.
-- **the doorbell commands to arm**, with the exact arguments. A worker arms one (the pool), the master arms two (external and pool).
+- **the doorbell commands to arm**, with the exact arguments. A worker arms one (the pool), the master arms two (external and pool). In a repo with wake hooks (`agent-bus wake on`) the list is empty: the `agent-bus wait` hook covers both channels.
 
 The session id comes from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for every session and keeps across `--resume`. A forked session (`--fork-session`) is a new member. Call `pool_join` again after renaming a session so the new name is picked up.
 

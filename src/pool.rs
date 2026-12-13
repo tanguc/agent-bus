@@ -404,6 +404,19 @@ pub(crate) fn session_unread(conn: &Connection, team: &str, alias: &str, sid: &s
 pub(crate) const TICKET_MAIL: &str = "SELECT id, task_id, sender_team, sender_alias, type, state, body, created_at \
      FROM messages WHERE recipient_team=?1 AND recipient_alias=?2 ORDER BY id";
 
+// (unread count, newest unread id) of a joined session's pool mailbox; None when the
+// session never joined, whose cursor would otherwise count the whole pool history
+pub(crate) fn session_newest(conn: &Connection, team: &str, alias: &str, sid: &str) -> Option<(i64, i64)> {
+    let pool = pool_key(team, alias);
+    member(conn, &pool, sid)?;
+    conn.query_row(
+        &format!("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM messages WHERE {} OR {}", POOL_WHERE, PENDING_TICKETS),
+        params![pool, sid, cursor(conn, &pool, sid), team, alias],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .ok()
+}
+
 // give each ticket its one reply, and forward anything else sent to a ticket address
 // (a second reply, a late one, or one from another agent) to the repo's own mailbox,
 // where the master reads it

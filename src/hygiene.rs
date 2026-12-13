@@ -169,7 +169,7 @@ pub(crate) fn validate_send(args: &Value) -> Option<Value> {
 }
 
 // ---------------------------------------------------------------- inbox cleanup
-fn pid_alive(pid: i32) -> bool {
+pub(crate) fn pid_alive(pid: i32) -> bool {
     // kill(0) and kill(-1) would signal whole groups, never treat them as a pid
     if pid <= 1 {
         return false;
