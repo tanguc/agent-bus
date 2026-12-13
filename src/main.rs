@@ -1,20 +1,12 @@
-// agent-bus — minimal A2A-shaped message bus for coordinating CLI agent sessions.
+// agent-bus: minimal A2A-shaped message bus for coordinating CLI agent sessions.
 //
-//   agent-bus                           first-time interactive setup wizard
-//   agent-bus serve                     MCP stdio server
-//   agent-bus install [--tool ..]       non-interactive installer / wizard
-//   agent-bus send --to X --body Y      send a message
-//   agent-bus poll  [--as a] [--team t] fetch new messages, advance cursor
-//   agent-bus peek  [--limit N] [--task-id id] [--since-id N]  read-only; no cursor advance
-//   agent-bus tasks [--filter all|open|mine|for-me]
-//   agent-bus prune [--days N]          delete messages older than N days
-//   agent-bus peers [--team t|*] [--unread]
-//   agent-bus whoami                    print identity + config source
-//   agent-bus doctor                    check bus health
-//   agent-bus register [--card ..]
-//   agent-bus guest [--card ..] [--as slug] [--ttl hours]
-//   agent-bus teams
-//   agent-bus version
+// Run `agent-bus help` for the full command list. Main groups:
+//   setup:     (no args) wizard, install, install-hook, doctor [--repair], whoami, version
+//   server:    serve (MCP over stdio), doorbell (inbound-mail watcher)
+//   mail:      send, poll, peek, tasks, prune
+//   identity:  register, guest, unregister, peers/roster, teams, create-team,
+//              rename-team, delete-team, sync
+//   pools:     pool (join, take, give, release), help pools
 //
 // Identity = AGENT_BUS_TEAM/AGENT_BUS_ALIAS (MCP serve) or --team/--as (CLI).
 // Guests live under team `tmp` (ephemeral, TTL); claim only from default/unknown|cli.
@@ -2851,8 +2843,8 @@ fn install_claude(repo: &str, team: &str, alias: &str, exe: &str) {
     let mcp_path = write_mcp_config(repo, team, alias, exe);
     println!("wrote {}", mcp_path.display());
 
-    // the bootstrap hardcodes machine-specific inbox paths, so it belongs in
-    // CLAUDE.local.md — loaded right after CLAUDE.md, and never committed
+    // the bootstrap is per-machine, so it goes in CLAUDE.local.md: loaded right
+    // after CLAUDE.md and never committed
     let local = PathBuf::from(repo).join("CLAUDE.local.md");
     refresh_bootstrap(Path::new(repo), team, alias).expect("write CLAUDE.local.md");
     println!("wrote agent-bus bootstrap into {}", local.display());
