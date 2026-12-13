@@ -24,6 +24,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod hygiene;
 mod pool;
 mod stats;
+#[cfg(test)]
+mod delivery_tests;
 
 // tests that repoint AGENT_BUS_HOME, or read back files under it, hold this lock
 #[cfg(test)]
@@ -133,21 +135,66 @@ fn short_id() -> String {
 }
 
 // ---------------------------------------------------------------- storage
-fn init_schema(conn: &Connection) {
-    conn.execute_batch(SCHEMA).expect("init schema");
-    conn.execute_batch(pool::POOL_SCHEMA).expect("init pool schema");
-    migrate_schema(conn);
+// schema history is PRAGMA user_version: step N of MIGRATIONS brings the db to version N+1.
+// init_schema applies the missing steps in one IMMEDIATE transaction and writes nothing
+// once the db is current. to add tables (procs, meta, ...) append a new step at the end;
+// never edit or reorder a shipped one. keep steps additive: binaries up to 0.2.21 ignore
+// user_version and run their own CREATE IF NOT EXISTS batch on every open of the same db
+type Migration = fn(&Connection) -> rusqlite::Result<()>;
+const MIGRATIONS: &[Migration] = &[migrate_baseline, migrate_indexes];
+
+// v1: the shape 0.2.21 built on every open. idempotent, so it also lifts any older db
+// (pre-teams, pre-guests, pre-pools) that never had a user_version
+fn migrate_baseline(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(pool::POOL_SCHEMA)?;
+    add_column(conn, "peers", "ephemeral", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "peers", "expires_at", "INTEGER")?;
+    add_column(conn, "pool_tickets", "msg_id", "INTEGER")?;
+    add_column(conn, "pool_tickets", "delivered_at", "INTEGER")?;
+    Ok(())
 }
 
-// additive columns for guest identities; ignore if already present
-fn migrate_schema(conn: &Connection) {
-    let _ = conn.execute(
-        "ALTER TABLE peers ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE peers ADD COLUMN expires_at INTEGER", []);
-    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN msg_id INTEGER", []);
-    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN delivered_at INTEGER", []);
+// v2: indexes for the mailbox, pool doorbell, ticket sweep and task rollup queries,
+// which otherwise scan all of messages (kept forever) on every poll and doorbell tick
+fn migrate_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_team, recipient_alias, id);
+         CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
+         CREATE INDEX IF NOT EXISTS idx_pool_tickets_session ON pool_tickets(pool, session_id);",
+    )
+}
+
+fn add_column(conn: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {
+    let has = conn
+        .prepare(&format!("SELECT 1 FROM pragma_table_info('{}') WHERE name=?1", table))?
+        .exists(params![col])?;
+    if !has {
+        conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, decl), [])?;
+    }
+    Ok(())
+}
+
+fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
+
+fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let target = MIGRATIONS.len() as i64;
+    // a newer binary may have migrated further; its steps are additive, so carry on
+    if schema_version(conn)? >= target {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // re-read under the lock: another process may have migrated while we waited
+    let from = schema_version(&tx)?;
+    for step in MIGRATIONS.iter().skip(from.max(0) as usize) {
+        step(&tx)?;
+    }
+    if from < target {
+        tx.pragma_update(None, "user_version", target)?;
+    }
+    tx.commit()
 }
 
 const GUEST_TEAM: &str = "tmp";
@@ -332,10 +379,20 @@ fn tool_guest(
 fn open_db() -> Connection {
     fs::create_dir_all(bus_home()).ok();
     fs::create_dir_all(inbox_dir()).ok();
-    let conn = Connection::open(db_path()).expect("open bus.db");
+    match open_db_at(&db_path()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("agent-bus: cannot open {}: {}", db_path().display(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn open_db_at(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").ok();
-    init_schema(&conn);
-    conn
+    init_schema(&conn)?;
+    Ok(conn)
 }
 
 // touch presence only — never create the peer. inserting here conjured card-less ghost
@@ -369,28 +426,33 @@ fn resolve_to(to: &str, my_team: &str) -> (String, String) {
     }
 }
 
-// actionable unread for a peer: exactly the rows poll() would return next — messages
-// past the peer's cursor, addressed to it, minus its own broadcast echo. It MUST mirror
-// poll's WHERE clause and watermark; a receipt-based count diverges permanently once the
-// cursor advances past a message that never got a receipt, so the flag sticks positive
-// and the doorbell rings on mail poll() can no longer deliver.
-fn unread_count(conn: &Connection, team: &str, alias: &str) -> i64 {
-    let last: i64 = conn
+// the mailbox of team/alias past its cursor: direct mail plus team and global broadcasts,
+// minus its own broadcast echo. poll() delivers these rows and unread_count() counts
+// them from this one text. they once had separate copies and a receipt-based count,
+// which drifted from the cursor, stuck the flag positive and looped the doorbell.
+// ?1 team, ?2 alias, ?3 cursor
+const MAILBOX_WHERE: &str = "id > ?3 AND ( \
+       (recipient_team=?1 AND recipient_alias=?2) \
+       OR (recipient_alias='*' AND (recipient_team=?1 OR recipient_team='*') \
+           AND NOT (sender_team=?1 AND sender_alias=?2)) \
+     )";
+
+fn read_cursor(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<i64> {
+    Ok(conn
         .query_row(
             "SELECT last_id FROM cursors WHERE team=?1 AND alias=?2",
             params![team, alias],
             |r| r.get(0),
         )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+        .optional()?
+        .unwrap_or(0))
+}
+
+// actionable unread for a peer: exactly the rows poll() would return next
+fn unread_count(conn: &Connection, team: &str, alias: &str) -> i64 {
+    let last = read_cursor(conn, team, alias).unwrap_or(0);
     conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE id > ?3 AND ( \
-           (recipient_team=?1 AND recipient_alias=?2) \
-           OR (recipient_alias='*' AND (recipient_team=?1 OR recipient_team='*') \
-               AND NOT (sender_team=?1 AND sender_alias=?2)) \
-         )",
+        &format!("SELECT COUNT(*) FROM messages WHERE {}", MAILBOX_WHERE),
         params![team, alias, last],
         |r| r.get(0),
     ).unwrap_or(0)
@@ -471,6 +533,27 @@ fn task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+// the one writer of message rows. state defaults to submitted for a task and info for
+// anything else; no task_id starts a new thread. returns (id, task_id)
+fn insert_message(
+    conn: &Connection,
+    from: (&str, &str),
+    to: (&str, &str),
+    task_id: Option<&str>,
+    mtype: &str,
+    state: Option<&str>,
+    body: &str,
+) -> rusqlite::Result<(i64, String)> {
+    let state = state.unwrap_or(if mtype == "task" { "submitted" } else { "info" });
+    let task_id = task_id.map(|s| s.to_string()).unwrap_or_else(short_id);
+    conn.execute(
+        "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![task_id, from.0, from.1, to.0, to.1, mtype, state, body, now_ms()],
+    )?;
+    Ok((conn.last_insert_rowid(), task_id))
+}
+
 // ---------------------------------------------------------------- tools
 fn tool_register(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
     let card = args["card"].as_str();
@@ -535,16 +618,9 @@ fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqli
     }
     let body  = args["body"].as_str().unwrap_or("");
     let mtype = args["type"].as_str().unwrap_or("message");
-    let state = args["state"].as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-        if mtype == "task" { "submitted".into() } else { "info".into() }
-    });
-    let task_id = args["task_id"].as_str().map(|s| s.to_string()).unwrap_or_else(short_id);
-    conn.execute(
-        "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![task_id, team, alias, rt, ra, mtype, state, body, now_ms()],
+    let (id, task_id) = insert_message(
+        conn, (team, alias), (&rt, &ra), args["task_id"].as_str(), mtype, args["state"].as_str(), body,
     )?;
-    let id = conn.last_insert_rowid();
     mark_seen(conn, team, alias)?;
     touch_doorbell(conn, &rt, &ra, team, alias);
 
@@ -591,48 +667,24 @@ fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqli
 }
 
 fn tool_poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Value> {
-    mark_seen(conn, team, alias)?;
-    let last: i64 = conn
-        .query_row(
-            "SELECT last_id FROM cursors WHERE team=?1 AND alias=?2",
-            params![team, alias],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
-
-    // self-echo exclusion: broadcast messages sent by ME are excluded from MY poll
-    let mut stmt = conn.prepare(
-        "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
-         FROM messages WHERE id > ?1 AND ( \
-           (recipient_team=?2 AND recipient_alias=?3) \
-           OR (recipient_alias='*' AND (recipient_team=?2 OR recipient_team='*') \
-               AND NOT (sender_team=?2 AND sender_alias=?3)) \
-         ) ORDER BY id",
-    )?;
-    let msgs: Vec<Value> = stmt
-        .query_map(params![last, team, alias], row_to_msg)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    if let Some(lastmsg) = msgs.last() {
-        let newlast = lastmsg["id"].as_i64().unwrap();
-        conn.execute(
-            "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(team, alias) DO UPDATE SET last_id=?3",
-            params![team, alias, newlast],
-        )?;
-    }
-
-    // write receipts for all delivered messages
-    drop(stmt);
-    for msg in &msgs {
-        let mid = msg["id"].as_i64().unwrap_or(0);
-        conn.execute(
-            "INSERT OR IGNORE INTO receipts(message_id, reader_team, reader_alias, read_at) \
-             VALUES(?1, ?2, ?3, ?4)",
-            params![mid, team, alias, now_ms()],
-        )?;
-    }
+    let msgs = immediate(conn, || {
+        mark_seen(conn, team, alias)?;
+        let last = read_cursor(conn, team, alias)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
+             FROM messages WHERE {} ORDER BY id",
+            MAILBOX_WHERE
+        ))?;
+        let msgs: Vec<Value> = stmt
+            .query_map(params![team, alias, last], row_to_msg)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids: Vec<i64> = msgs.iter().filter_map(|m| m["id"].as_i64()).collect();
+        if let Some(&top) = ids.last() {
+            advance_cursor(conn, team, alias, top)?;
+        }
+        write_receipts(conn, &ids, team, alias)?;
+        Ok(msgs)
+    })?;
 
     // refresh the flag to the post-drain count (0 once caught up), so a watcher
     // that reads the flag sees the drop instead of a stale positive
@@ -644,6 +696,41 @@ fn tool_poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Val
         "count": msgs.len(),
         "messages": msgs,
     }))
+}
+
+// run f in one BEGIN IMMEDIATE transaction, or in the caller's if one is already open.
+// taking the write lock before reading the cursor is what stops two pollers of one
+// mailbox from both reading the same cursor and getting the same messages
+fn immediate<T>(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    if !conn.is_autocommit() {
+        return f();
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let out = f()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+// a cursor only moves forward, whatever order concurrent writers commit in
+fn advance_cursor(conn: &Connection, team: &str, alias: &str, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
+         ON CONFLICT(team, alias) DO UPDATE SET last_id=MAX(last_id, excluded.last_id)",
+        params![team, alias, id],
+    )?;
+    Ok(())
+}
+
+fn write_receipts(conn: &Connection, ids: &[i64], team: &str, alias: &str) -> rusqlite::Result<()> {
+    let now = now_ms();
+    for id in ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO receipts(message_id, reader_team, reader_alias, read_at) \
+             VALUES(?1, ?2, ?3, ?4)",
+            params![id, team, alias, now],
+        )?;
+    }
+    Ok(())
 }
 
 // read-only view — does NOT advance cursor or write receipts
@@ -711,17 +798,19 @@ fn tool_peek(conn: &Connection, args: &Value) -> rusqlite::Result<Value> {
 // task rollup — latest state per task_id, using first message for from/to/type.
 // bounded: default filter is 'open' + a row LIMIT + a per-task body preview, so the
 // result stays small (the old default returned every task, all teams — a 2.2M blob).
+// first and last message of every thread; the GROUP BY reads idx_messages_task
+const TASKS_BASE: &str = "SELECT fm.task_id, fm.type, lm.state, \
+            fm.sender_team, fm.sender_alias, fm.recipient_team, fm.recipient_alias, \
+            lm.body, lm.created_at \
+            FROM messages fm \
+            INNER JOIN (SELECT task_id, MIN(id) first_id, MAX(id) last_id \
+                        FROM messages GROUP BY task_id) agg ON fm.id = agg.first_id \
+            INNER JOIN messages lm ON lm.id = agg.last_id";
+
 fn tool_tasks(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
     let filter = args["filter"].as_str().unwrap_or("open"); // was "all"
     let limit  = args["limit"].as_i64().unwrap_or(50).clamp(1, 1000);
-
-    let base = "SELECT fm.task_id, fm.type, lm.state, \
-                fm.sender_team, fm.sender_alias, fm.recipient_team, fm.recipient_alias, \
-                lm.body, lm.created_at \
-                FROM messages fm \
-                INNER JOIN (SELECT task_id, MIN(id) first_id, MAX(id) last_id \
-                            FROM messages GROUP BY task_id) agg ON fm.id = agg.first_id \
-                INNER JOIN messages lm ON lm.id = agg.last_id";
+    let base = TASKS_BASE;
 
     let mut tasks: Vec<Value> = match filter {
         "open" => {
@@ -950,15 +1039,14 @@ fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
         expired_guests = expire_guests(conn).unwrap_or(0);
         for o in &orphans {
             // append a terminal 'failed' back to the sender so they stop waiting
-            conn.execute(
-                "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-                 VALUES(?1,'bus','sync',?2,?3,'task','failed',?4,?5)",
-                params![
-                    o["task_id"].as_str().unwrap_or(""),
-                    o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""),
-                    format!("auto-failed by sync: recipient {} is no longer registered", o["to"].as_str().unwrap_or("?")),
-                    now_ms()
-                ],
+            insert_message(
+                conn,
+                ("bus", "sync"),
+                (o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or("")),
+                Some(o["task_id"].as_str().unwrap_or("")),
+                "task",
+                Some("failed"),
+                &format!("auto-failed by sync: recipient {} is no longer registered", o["to"].as_str().unwrap_or("?")),
             )?;
             // a ring for a sender that is not registered would only leave an orphan flag file
             if peer_exists(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or("")) {
@@ -3194,7 +3282,7 @@ mod tests {
             std::env::set_var("AGENT_BUS_HOME", d);
         });
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         c
     }
 

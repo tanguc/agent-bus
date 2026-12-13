@@ -407,7 +407,7 @@ mod tests {
             std::env::set_var("AGENT_BUS_HOME", d);
         });
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         c
     }
 

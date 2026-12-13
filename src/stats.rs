@@ -417,7 +417,7 @@ mod tests {
 
     fn fixture() -> Connection {
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         c
     }
 
