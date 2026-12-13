@@ -6,7 +6,7 @@
 // never arms or re-arms anything
 
 use std::io::Read as _;
-use crate::db::{bus_home, now_ms, open_db};
+use crate::db::{bus_home, flag_path, inbox_dir, now_ms, open_db};
 use crate::mailbox::{MAILBOX_WHERE, read_cursor};
 use crate::identity::{cli_alias, cli_team, discover_identity, is_guest_team, mcp_identity};
 use crate::doorbell::{lock_path, watcher_pid};
@@ -15,12 +15,12 @@ use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 use std::fs;
 use std::io;
+use crate::watch::{next_timeout, Watch, Woke, FALLBACK};
 use crate::{hygiene, pool};
 use std::time::SystemTime;
 use std::collections::HashMap;
 use std::io::IsTerminal;
 
-const TICK_MS: u64 = 2000;
 // session ids remembered per Claude process: /clear starts a new one while the MCP
 // server, and so the pool membership, keeps the id it was launched with
 const KEEP_SIDS: usize = 8;
@@ -221,13 +221,20 @@ pub(crate) fn cli_wait(flags: &HashMap<String, String>) {
     }
     save(&path, &st);
 
-    let tick = std::time::Duration::from_millis(TICK_MS);
-    let mut first = true;
+    // files whose change wakes this waiter: a newer waiter's state file (renamed into
+    // wait/), the external flag and every remembered session's pool flag (rewritten in
+    // place), and new files in the team dir (a ticket reply from an older sender rings
+    // its own flag there). the db scan stays the judge; files only say when to look
+    let pk = pool::pool_key(&team, &alias);
+    let dirs = [wait_dir(), inbox_dir().join(&team), inbox_dir().join(&pk)];
+    let mut files = vec![flag_path(&team, &alias)];
+    files.extend(st.sids.iter().map(|s| flag_path(&pk, s)));
+    // claude's exit wakes the waiter once; a pid that lingers as a zombie is then left
+    // to the periodic check, so it can't spin
+    let mut pids = vec![claude as i32];
+    let mut timeout = FALLBACK;
     loop {
-        if !first {
-            std::thread::sleep(tick);
-        }
-        first = false;
+        let w = Watch::arm(&dirs, &files, &pids);
         let cur = load(&path);
         if cur.pid != me {
             return; // a newer waiter of this Claude process took over
@@ -242,6 +249,11 @@ pub(crate) fn cli_wait(flags: &HashMap<String, String>) {
             eprintln!("{}", ring_text(&team, &alias, n_ext, n_pool));
             std::process::exit(2);
         }
+        let woke = w.wait(timeout);
+        if woke == Woke::Exit {
+            pids.clear();
+        }
+        timeout = next_timeout(woke);
     }
 }
 

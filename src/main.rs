@@ -43,6 +43,7 @@ mod pool;
 mod release;
 mod stats;
 mod wake;
+mod watch;
 #[cfg(test)]
 mod delivery_tests;
 

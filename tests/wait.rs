@@ -127,6 +127,58 @@ fn rings_on_new_mail_and_not_again_for_ignored_mail() {
 }
 
 #[test]
+fn mail_wakes_the_waiter_within_a_second() {
+    let bus = setup();
+    let claude = fake_claude();
+    let mut w = bus.wait(claude.id(), "s1", "Stop", "");
+    { let r = settle(&mut w, 1); assert!(r.is_none(), "nothing unread, keeps waiting: {:?}", r); }
+    let start = Instant::now();
+    bus.send("hello");
+    let (code, took, _) = ended_within(&mut w, start, Duration::from_secs(5)).expect("rings on new mail");
+    assert_eq!(code, 2);
+    // the send itself is a process start and a db write; the old 2s tick took up to 2s
+    assert!(took < Duration::from_secs(1), "mail to wake took {:?}", took);
+    kill(claude);
+}
+
+// exit status and how long after `start` the waiter ended, polled every 5ms
+fn ended_within(c: &mut Child, start: Instant, max: Duration) -> Option<(i32, Duration, String)> {
+    while start.elapsed() < max {
+        if let Some(st) = c.try_wait().unwrap() {
+            let took = start.elapsed();
+            let mut err = String::new();
+            use std::io::Read;
+            c.stderr.take().unwrap().read_to_string(&mut err).unwrap();
+            return Some((st.code().unwrap_or(-1), took, err));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    None
+}
+
+#[test]
+fn pool_mail_wakes_the_waiter_within_a_second() {
+    let bus = setup();
+    for sid in ["s1", "s2"] {
+        let out = bus.cmd().args(["pool", "join", "--team", "acme", "--as", "api"])
+            .env("AGENT_BUS_SESSION_ID", sid).output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    }
+    let claude = fake_claude();
+    let mut w = bus.wait(claude.id(), "s1", "Stop", "");
+    { let r = settle(&mut w, 1); assert!(r.is_none(), "nothing unread, keeps waiting: {:?}", r); }
+    let start = Instant::now();
+    let out = bus.cmd().args(["send", "--team", "acme", "--as", "api", "--to", "pool:*", "--body", "hi"])
+        .env("AGENT_BUS_SESSION_ID", "s2").output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let (code, took, err) = ended_within(&mut w, start, Duration::from_secs(5)).expect("rings on pool mail");
+    assert_eq!(code, 2);
+    assert!(err.contains("1 in the pool"), "{}", err);
+    assert!(took < Duration::from_secs(1), "pool mail to wake took {:?}", took);
+    kill(claude);
+}
+
+#[test]
 fn startup_backlog_does_not_wake_but_stop_backlog_does() {
     let bus = setup();
     let claude = fake_claude();
