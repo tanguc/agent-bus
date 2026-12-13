@@ -7,14 +7,14 @@ Release, install, rollout and maintenance procedures.
 Releases are cut from `main`. There is no release branch.
 
 1. Bump `version` in `Cargo.toml`.
-2. `cargo build --release && cargo test`. Build from a clean tree, otherwise `agent-bus version` reports `-dirty`.
-3. Install the binary (below) and check `agent-bus version`.
-4. Commit, then tag with `git tag -a vX.Y.Z -m "..."`.
+2. Commit, then `task install` (runs the tests, builds and installs, below). Build from a clean tree, otherwise `agent-bus version` reports `-dirty`.
+3. Check `agent-bus version`, and `agent-bus doctor` for processes still on the old build (`procs_stale`, `procs_outdated`).
+4. Tag with `git tag -a vX.Y.Z -m "..."`.
 5. `git push origin main --tags`.
 
 ## Install the binary
 
-Many MCP servers and doorbells run `~/.cargo/bin/agent-bus` at the same moment. A plain `cp` over it rewrites the running file in place. On Apple Silicon it also leaves the new binary killed at launch (exit 137) until it is re-signed, even though `codesign -v` says it is valid. So install by atomic rename and re-sign:
+Many MCP servers and doorbells run `~/.cargo/bin/agent-bus` at the same moment. A plain `cp` over it rewrites the running file in place. On Apple Silicon it also leaves the new binary killed at launch (exit 137) until it is re-signed, even though `codesign -v` says it is valid. So install by atomic rename and re-sign. `task install` does this through `scripts/install.sh`:
 
 ```sh
 cp target/release/agent-bus ~/.cargo/bin/agent-bus.new
@@ -22,9 +22,9 @@ codesign --force --sign - ~/.cargo/bin/agent-bus.new
 mv -f ~/.cargo/bin/agent-bus.new ~/.cargo/bin/agent-bus
 ```
 
-The rename gives the new file a new inode, so running processes keep the old one untouched. `task install` (`cargo install --path . --force`) is fine on a machine where nothing is running yet.
+The rename gives the new file a new inode, so running processes keep the old one untouched. `task install -- /tmp/x/agent-bus` installs somewhere else, to test the procedure.
 
-Never run `serve` or `doorbell` from `target/release/`: a rebuild replaces the file under the running process and it spins. Run the installed copy.
+Never run `serve` or `doorbell` from `target/release/`: a rebuild replaces the file under the running process and it spins. Both refuse to start from a cargo `target/` dir unless `AGENT_BUS_ALLOW_DEV=1`, and the install script refuses to rebuild while anything runs from this tree's `target/release`. See `agent-bus help release`.
 
 Running sessions keep the binary and identity they started with. Restart a session to pick up a new version or an edited `.mcp.json`.
 

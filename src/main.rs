@@ -2264,7 +2264,7 @@ fn cli_doctor(flags: &HashMap<String, String>) {
     if on_path {
         checks.push(json!({"check":"binary_on_path","status":"ok"}));
     } else {
-        checks.push(json!({"check":"binary_on_path","status":"fail","note":"not on PATH — run 'cargo install --path .'"}));
+        checks.push(json!({"check":"binary_on_path","status":"fail","note":"not on PATH — run 'task install' in the agent-bus checkout"}));
         all_ok = false;
     }
 
