@@ -226,9 +226,9 @@ mod tests {
         crate::db::init_schema(&c).unwrap();
         crate::identity::tool_register(&c, "t", "a", &json!({})).unwrap();
         crate::identity::tool_register(&c, "t", "b", &json!({})).unwrap();
-        crate::call_tool(&c, "t", "a", "send", &json!({"to": "b", "body": "secret-body-text"}));
-        crate::call_tool(&c, "t", "b", "poll", &json!({}));
-        crate::call_tool(&c, "t", "a", "send", &json!({"body": "no to"}));
+        crate::mcp_server::call_tool(&c, "t", "a", "send", &json!({"to": "b", "body": "secret-body-text"}));
+        crate::mcp_server::call_tool(&c, "t", "b", "poll", &json!({}));
+        crate::mcp_server::call_tool(&c, "t", "a", "send", &json!({"body": "no to"}));
 
         let text = fs::read_to_string(path()).unwrap();
         stop(&home);

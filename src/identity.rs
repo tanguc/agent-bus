@@ -522,7 +522,8 @@ mod tests {
     use super::*;
     use crate::db::mem;
     use crate::mailbox::{tool_poll, tool_prune, tool_send};
-    use crate::{BLOCK_END, call_tool};
+    use crate::BLOCK_END;
+    use crate::mcp_server::call_tool;
 
     #[test]
     fn peers_roster_scoping() {

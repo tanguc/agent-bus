@@ -180,7 +180,7 @@ mod tests {
         let c = rusqlite::Connection::open_in_memory().unwrap();
         crate::db::init_schema(&c).unwrap();
         let (mut team, mut alias) = ("astrub".to_string(), "client".to_string());
-        respond(line, |req| crate::handle(&c, &mut team, &mut alias, req))
+        respond(line, |req| crate::mcp_server::handle(&c, &mut team, &mut alias, req))
     }
 
     #[test]

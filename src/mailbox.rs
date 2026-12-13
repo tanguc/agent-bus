@@ -554,8 +554,8 @@ pub(crate) fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value>
 mod tests {
     use super::*;
     use crate::db::mem;
-    use crate::{tool_peers, tool_register, tool_unregister};
-    use crate::identity::tool_delete_team;
+    use crate::tool_register;
+    use crate::identity::{tool_delete_team, tool_peers, tool_unregister};
 
     #[test]
     fn same_team_task_roundtrip() {
