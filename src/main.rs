@@ -2347,7 +2347,7 @@ fn cli_doctor(flags: &HashMap<String, String>) {
                     "note":if ok { "rewired the wait hooks for this identity" } else { "could not rewrite .claude/settings.local.json" }}));
             }
             wake::Wired::Stale => checks.push(json!({"check":"wake_hook","status":"warn",
-                "note":"wait hooks are stale (other identity or missing event) — run 'agent-bus doctor --repair'"})),
+                "note":"wait hooks are stale (other identity or missing event), run 'agent-bus doctor --repair'"})),
         }
 
         if bootstrap_is_canonical(&cwd, et, ea) {

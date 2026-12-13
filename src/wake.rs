@@ -369,7 +369,7 @@ pub(crate) fn cli_wake(flags: &HashMap<String, String>, pos: &[String]) {
         .or_else(|| discover_identity(&cwd))
         .or_else(|| mcp_identity(&cwd.join(".mcp.json")));
     let Some((team, alias)) = id else {
-        eprintln!("error: no agent-bus identity in {} — run it in a repo set up with 'agent-bus install', or pass --team and --as", cwd.display());
+        eprintln!("error: no agent-bus identity in {}: run it in a repo set up with 'agent-bus install', or pass --team and --as", cwd.display());
         std::process::exit(1);
     };
     let action = pos.first().map(|s| s.as_str()).unwrap_or("status");
