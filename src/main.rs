@@ -21,7 +21,9 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod hygiene;
 mod pool;
+mod stats;
 
 // tests that repoint AGENT_BUS_HOME, or read back files under it, hold this lock
 #[cfg(test)]
@@ -82,14 +84,33 @@ fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 fn bus_home() -> PathBuf {
-    std::env::var("AGENT_BUS_HOME")
+    let p = std::env::var("AGENT_BUS_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".agent-bus"))
+        .unwrap_or_else(|_| home_dir().join(".agent-bus"));
+    #[cfg(test)]
+    refuse_real_home(&p);
+    p
 }
 fn db_path() -> PathBuf {
-    std::env::var("AGENT_BUS_DB")
+    let p = std::env::var("AGENT_BUS_DB")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| bus_home().join("bus.db"))
+        .unwrap_or_else(|_| bus_home().join("bus.db"));
+    #[cfg(test)]
+    refuse_real_home(&p);
+    p
+}
+
+// a test that reaches the live bus (db, flags, pid files) is a bug: stop it right there
+#[cfg(test)]
+fn refuse_real_home(p: &Path) {
+    let real = home_dir().join(".agent-bus");
+    let canon = |x: &Path| fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+    if p.starts_with(&real) || canon(p).starts_with(canon(&real)) {
+        panic!(
+            "test resolved the bus home to the real {}; set AGENT_BUS_HOME to a temp dir first",
+            real.display()
+        );
+    }
 }
 fn inbox_dir() -> PathBuf {
     bus_home().join("inbox")
@@ -705,7 +726,7 @@ fn tool_tasks(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusql
     let mut tasks: Vec<Value> = match filter {
         "open" => {
             // 'info' is a status state, not open work — must match doctor's open_tasks count
-            let sql = format!("{} WHERE lm.state NOT IN ('completed','failed','info') ORDER BY lm.created_at DESC LIMIT ?1", base);
+            let sql = format!("{} WHERE lm.state NOT IN ({}) ORDER BY lm.created_at DESC LIMIT ?1", base, hygiene::not_open_sql());
             let mut stmt = conn.prepare(&sql)?;
             let x = stmt.query_map(params![limit], task_row)?.collect::<rusqlite::Result<Vec<_>>>()?; x
         }
@@ -886,20 +907,22 @@ fn global_hook_present() -> bool {
 fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
     let mut orphans: Vec<Value> = vec![];
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT a.task_id, fm.recipient_team, fm.recipient_alias, \
                     fm.sender_team, fm.sender_alias, lm.state \
              FROM messages fm \
              JOIN (SELECT task_id, MIN(id) fid, MAX(id) lid FROM messages GROUP BY task_id) a ON fm.id=a.fid \
              JOIN messages lm ON lm.id=a.lid \
-             WHERE lm.state IN ('submitted','working','accepted') AND fm.recipient_alias<>'*'",
-        )?;
+             WHERE lm.state NOT IN ({}) AND fm.recipient_alias<>'*'",
+            hygiene::not_open_sql()
+        ))?;
         let rows = stmt.query_map([], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
         )))?;
         for (task_id, rt, ra, st, sa, state) in rows.flatten() {
-            if !pool::is_pool_team(&rt) && !peer_exists(conn, &rt, &ra) {
+            // ticket addresses (alias~t-id) are answered through a pool, not a registered peer
+            if !pool::is_pool_team(&rt) && !ra.contains('~') && !peer_exists(conn, &rt, &ra) {
                 orphans.push(json!({
                     "task_id": task_id, "to": format!("{}/{}", rt, ra),
                     "from": format!("{}/{}", st, sa), "state": state,
@@ -937,7 +960,10 @@ fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
                     now_ms()
                 ],
             )?;
-            touch_doorbell(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""), "bus", "sync");
+            // a ring for a sender that is not registered would only leave an orphan flag file
+            if peer_exists(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or("")) {
+                touch_doorbell(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""), "bus", "sync");
+            }
             failed += 1;
         }
         for d in &dead {
@@ -1152,7 +1178,10 @@ fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Valu
         "register" if args["ephemeral"].as_bool().unwrap_or(false)
                             => tool_guest(conn, team, alias, args),
         "register"          => tool_register(conn, team, alias, args),
-        "send"              => pool::send(conn, team, alias, args),
+        "send"              => match hygiene::validate_send(args) {
+                                   Some(refusal) => Ok(refusal),
+                                   None          => pool::send(conn, team, alias, args),
+                               },
         "poll"              => pool::poll(conn, team, alias),
         "pool_join"         => pool::tool_pool_join(conn, team, alias, args),
         "pool"              => pool::tool_pool(conn, team, alias),
@@ -2274,9 +2303,12 @@ fn cli_doctor(flags: &HashMap<String, String>) {
         // fm.task_id must be qualified — bare `task_id` is ambiguous against agg and
         // the resulting SQL error used to be swallowed, always reporting 0 open
         let open: rusqlite::Result<i64> = conn.query_row(
-            "SELECT COUNT(DISTINCT fm.task_id) FROM messages fm \
-             INNER JOIN (SELECT task_id, MAX(id) last_id FROM messages GROUP BY task_id) agg ON fm.id=agg.last_id \
-             WHERE fm.state NOT IN ('completed','failed','info')",
+            &format!(
+                "SELECT COUNT(DISTINCT fm.task_id) FROM messages fm \
+                 INNER JOIN (SELECT task_id, MAX(id) last_id FROM messages GROUP BY task_id) agg ON fm.id=agg.last_id \
+                 WHERE fm.state NOT IN ({})",
+                hygiene::not_open_sql()
+            ),
             [],
             |r| r.get(0),
         );
@@ -3023,6 +3055,8 @@ fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
         "pool"                 => (&["team", "as", "name", "note"], 2), // positionals: action [name]
         "sync"                 => (&["fix"], 0),
+        "clean"                => (&["fix"], 0),
+        "stats"                => (&["since", "team"], 0),
         _                      => (&[], 0),
     }
 }
@@ -3057,6 +3091,9 @@ fn usage() -> &'static str {
      \x20                            --repair recreates a missing/mismatched .mcp.json\n\
      install-hook                  add a global SessionStart drift-check to ~/.claude/settings.json\n\
      sync [--fix]                  find bus-wide orphans (dead recipients/cursors); --fix reconciles\n\
+     clean [--fix]                 remove inbox leftovers (orphan flags, dead watcher pid files, empty\n\
+     \x20                            dirs); dry run unless --fix, never touches messages\n\
+     stats [--since DAYS] [--team T]   read-only bus statistics (volume, latency, tasks, backlog)\n\
      version\n\
      \n\
      --help    show this message           --json    print the raw JSON object\n\
@@ -3096,7 +3133,7 @@ fn main() {
         "prune", "peers", "roster", "teams", "create-team", "delete-team",
         "rename-team", "register", "guest", "unregister", "whoami",
         "doctor", "doorbell", "install-hook", "sync", "version", "--version", "-V",
-        "pool",
+        "pool", "clean", "stats",
     ];
     if !COMMANDS.contains(&cmd) {
         eprintln!("error: unknown command `{}`\n", cmd);
@@ -3132,6 +3169,8 @@ fn main() {
         "pool"                => cli_pool(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),
         "sync"                => cli_sync(&flags),
+        "clean"               => hygiene::cli_clean(&flags),
+        "stats"               => stats::cli_stats(&flags),
         "version" | "--version" | "-V" => println!("{}", version_string()),
         "" | "setup"          => wizard(),
         other => {

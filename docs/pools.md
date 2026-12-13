@@ -111,6 +111,11 @@ Every refusal has the same shape:
 | `ticket_expired` | a reply after 24 hours | same |
 | `ticket_unknown` | the ticket id does not exist | copy the address from the original message's last line |
 | `ticket_not_yours` | someone other than the recipient answers a ticket | write to the repo identity |
+| `bad_address` | `to` is not an alias, `team/alias`, `team:NAME`, `all`, `*`, `pool:NAME`, `pool:*` or a ticket address; names are letters, digits, `.`, `_`, `-` | fix the address; `peers(team: "*")` lists identities |
+| `bad_type` | `type` is not `task`, `status` or `message` | resend with one of them, or leave it out |
+| `bad_state` | `state` is not `submitted`, `working`, `accepted`, `info`, `completed`, `failed`, `done`, `closed`, `canceled` or `cancelled` | resend with one of them, or leave it out |
+| `bad_task_id` | `task_id` has spaces or markup characters | reuse the id from the original message, or leave it out |
+| `empty_body` | `body` is missing or blank | put the message text in `body` |
 
 ## CLI
 
