@@ -26,6 +26,8 @@ Sources: the hooks reference (`code.claude.com/docs/en/hooks.md`, sections "Run 
 | Exit / quit | Running background hooks get SIGTERM. No orphans. | log: `TERM name=stop2` at `/exit` |
 | Hook environment | `CLAUDE_CODE_SESSION_ID` and `CLAUDE_PROJECT_DIR` are set and match stdin's `session_id`. | log |
 | Does a running `asyncRewake` hook block `/goal`? | No. A goal was set and achieved in one turn while a 660s `asyncRewake` hook was running. | pane: `Goal achieved (2s · 1 turn)` while the hook pid was alive |
+| `async` and `asyncRewake` together? | Still wakes on exit 2. Setting both keeps an older Claude Code that predates `asyncRewake` from running the waiter as a blocking hook. | SessionStart hook with both fields, exit 2 after 8s: woke the idle session |
+| Which process is the hook's parent? | Claude Code itself when the command is one simple command (`sh -c` execs it); `/bin/sh` for a compound command. `CLAUDE_PID` is set in the hook environment to Claude Code's pid either way. | log: `ppid=27265 pcmd=claude claude_pid=27265` vs `ppid=27281 pcmd=/bin/sh claude_pid=27265` |
 | Hot reload | Edits to `.claude/settings.json` hooks apply to the running session. | removed UserPromptSubmit hook stopped firing on the next prompt |
 
 ### MCP channels
