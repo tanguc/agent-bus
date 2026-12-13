@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::BTreeMap;
 use crate::db::{db_path, now_ms, open_db};
+use crate::mailbox::unread_count;
 
 const DAY_MS: i64 = 86_400_000;
 

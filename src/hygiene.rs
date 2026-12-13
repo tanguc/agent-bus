@@ -394,6 +394,7 @@ pub(crate) fn cli_clean(flags: &HashMap<String, String>) {
 mod tests {
     use super::*;
     use crate::db::{bus_home, db_path, home_dir, init_schema, now_ms, refuse_real_home, short_id};
+    use crate::mailbox::{tool_sync, tool_tasks};
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ab-hyg-{}-{}-{}", tag, std::process::id(), short_id()));

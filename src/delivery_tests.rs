@@ -1,6 +1,7 @@
 // delivery correctness: schema migrations, cursor atomicity, poll/unread parity, indexes
 use super::*;
 use crate::db::{MIGRATIONS, SCHEMA, init_schema, open_db_at, schema_version, short_id};
+use crate::mailbox::{MAILBOX_WHERE, TASKS_BASE, advance_cursor, insert_message, read_cursor, tool_poll, tool_send, unread_count};
 
 fn scratch(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ab-deliv-{}-{}", tag, short_id()));
