@@ -25,4 +25,4 @@ libc = "0.2"
 opt-level = 3        # max optimization (release default; was pinned to 2)
 lto = true          # link-time optimization across crates
 codegen-units = 1   # whole-program optimization, no parallel-codegen penalty
-strip = true        # drop debug symbols — smaller binary
+strip = true        # drop debug symbols, smaller binary
