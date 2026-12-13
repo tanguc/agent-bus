@@ -56,12 +56,38 @@ one under `SessionStart`, one under `Stop`. `agent-bus wake off` removes them, `
 
 `agent-bus wait`:
 
-- reads the hook JSON on stdin (`session_id`, `hook_event_name`, `source`) and keys its state on the Claude Code process (`CLAUDE_PID`), in `~/.agent-bus/wait/<pid>.json`: the newest waiter's pid, the newest message id it woke the session for, and the session ids this process has had. A new waiter writes its pid there; an older one sees that within 2s and exits 0 without output.
+- reads the hook JSON on stdin (`session_id`, `hook_event_name`, `source`) and keys its state on the Claude Code process (`CLAUDE_PID`), in `~/.agent-bus/wait/<pid>.json`: the newest waiter's pid, the newest message id it woke the session for, and the session ids this process has had. A new waiter writes its pid there; an older one sees the change at once and exits 0 without output.
 - watches the pool mailbox of every remembered session id that joined the pool. After `/clear` the hook gets a new session id while the MCP server keeps its launch id, so both are kept.
 - watches the external mailbox when this session may read it: it is the master, or no master is set and nobody else holds the doorbell lock (`<alias>.watcher.pid`). A live Monitor doorbell keeps the lock; a dead holder or this session's previous waiter is taken over.
 - exits 2 with `BUS: new mail for acme/api (2 external, 1 in the pool). This is the agent-bus wake hook, not an error: call poll() and act on the messages.` on stderr as soon as there is unread mail newer than the last wake. Mail the model leaves unread does not wake it again; newer mail does.
 - on `SessionStart` with `startup` or `resume` it records the backlog as seen instead of ringing: a new window must not start working on its own before the user types. The session drains the backlog on its first turn, as the protocol says. `/clear` and `/compact` do ring.
 - exits 0 when Claude Code is gone, and Claude Code itself sends SIGTERM to its hooks on exit.
+- sleeps until a file it cares about changes, see below.
+
+### How a waiter notices mail
+
+A waiter used to scan the db every 2 seconds. It now sleeps on file-change notifications from the OS (`src/watch.rs`) and scans when one arrives. The notification only means "look now": the db scan decides whether there is mail newer than the last wake, as before.
+
+Every send rewrites flag files under `~/.agent-bus/inbox/`, so those are what a waiter watches:
+
+| Path | Why |
+|---|---|
+| `inbox/<team>/<alias>.flag` | external mail and broadcasts rewrite it in place with the unread count |
+| `inbox/<team>~<alias>/<sid>.flag`, one per remembered session id | pool mail and ticket replies rewrite it in place |
+| `inbox/<team>/` (entries) | a flag created for the first time, and a ticket reply from an older agent-bus, which creates `<alias>~t-<id>.flag` there |
+| `inbox/<team>~<alias>/` (entries) | a session's pool flag created for the first time |
+| `wait/` (entries) | a newer waiter renames its state file in, which is the takeover signal |
+| the Claude Code process | its exit ends the waiter at once |
+
+A dir watch sees entries added, removed or renamed, not a rewrite of an existing file, so the flags are watched as files too. A dir that doesn't exist yet (a fresh home has no `inbox/<team>~<alias>/`) is watched through its nearest existing parent, whose entry list changes when it gets created. Nothing is created ahead of time, so `clean` sees no empty dirs.
+
+Watches are armed before each scan and waited on after it, so a change that lands during the scan wakes the next wait instead of being lost. Changes within 15 ms of each other count as one (a broadcast rewrites several flags). A change that rings nothing gets one more scan 250 ms later: a sender writing inside a transaction rewrites its flag before the commit makes the row visible.
+
+Without any change a waiter still scans every 30 seconds, so a missed notification costs at most 30 s, and the Claude process check runs at least that often.
+
+Platforms: kqueue (`EVFILT_VNODE` on the paths, `EVFILT_PROC` `NOTE_EXIT` on the Claude pid) on macOS and the BSDs, inotify plus `pidfd_open` on Linux (without pidfd, Linux 5.3 and older, the Claude check falls back to the 30 s scan). Any other platform, or a setup that fails at runtime (out of file descriptors, a filesystem without notifications), falls back to the old 2 s tick.
+
+Measured on macOS with debug builds: mail to wake went from 400 to 1500 ms (mean 950) to 22 to 44 ms (mean 36), counting the sending process. An idle waiter does two scans a minute instead of thirty.
 
 The MCP server serves `WAKE_PROTOCOL` (in `src/mcp.rs`) instead of the Monitor instructions when the repo has wait hooks, and tool results that list doorbells (`pool_join`, `pool_role`, `poll` with `role_changed`) get an empty `doorbells` list and a `wake` note.
 
@@ -79,7 +105,7 @@ agent-bus sets the undocumented `rewakeMessage` and `rewakeSummary` fields, so t
 
 Interactive session in a scratch repo with the agent-bus MCP server and the wait hooks, Claude Code 2.1.346, no user input between steps:
 
-- mail sent from the CLI to the idle session: woken within 2s, it polled and replied
+- mail sent from the CLI to the idle session: woken within 2s (this ran with the old 2s tick), it polled and replied
 - `/compact`, then mail: one waiter left running, woken again
 - `pool_join` returned `doorbells: []` and the `wake` note
 - `/clear`, then a pool message from another session: woken through the pre-clear session id

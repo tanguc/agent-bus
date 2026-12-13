@@ -13,7 +13,7 @@ An MCP server can only answer when the agent calls it, so an idle session never 
 
 1. At session start the agent registers, polls to drain the backlog, then arms the doorbell as a persistent Claude Code `Monitor`.
 2. A sender inserts a message and rewrites the recipient's flag with the new unread count.
-3. The doorbell checks the flag every 2 seconds. When the content goes up, it prints `BUS: new mail for team/alias` and the session wakes.
+3. The doorbell wakes when the flag changes (see [Waking on file changes](#waking-on-file-changes)). When the content goes up, it prints `BUS: new mail for team/alias` and the session wakes.
 4. The session calls `poll`. That selects messages with `id > cursor.last_id`, advances the cursor, writes receipts and rewrites the flag (now 0).
 5. The doorbell sees the count drop and stays quiet.
 
@@ -36,13 +36,23 @@ The native doorbell therefore rings once at startup when the flag is already pos
 
 ### Takeover must not signal the old watcher
 
-A new persistent watcher used to send SIGTERM to the old PID, which Claude Code's Monitor showed as `exit 143`. Takeover now only overwrites `watcher.pid`. The old watcher sees on its next tick that the lock holds another PID and exits 0. No signals are sent, and never signal the old PID by hand. `doorbell --once` only reads the lock, so it can never displace a persistent watcher.
+A new persistent watcher used to send SIGTERM to the old PID, which Claude Code's Monitor showed as `exit 143`. Takeover now only overwrites `watcher.pid`. The old watcher wakes on the lock file change, sees that the lock holds another PID and exits 0. No signals are sent, and never signal the old PID by hand. `doorbell --once` only reads the lock, so it can never displace a persistent watcher.
 
 ### The unread count must follow the poll cursor
 
 `unread_count` once counted messages with no receipt, while `poll` selects messages past the cursor. Those are two different watermarks and they drifted apart. If an identity's cursor ends up ahead of an addressed message that was never receipted (early-bus ordering, a message delivered before the first drain), poll can never return it again, but a receipt-based count keeps including it. The flag then stays positive forever, the doorbell rings at every startup, poll returns nothing, the flag never clears, and re-arming loops until the Monitor dies with `exit 144`.
 
 `unread_count` now counts exactly poll's `WHERE` clause (`id > cursor.last_id` and addressed to me), so right after a poll the count is 0 by construction. `peers --unread` uses the same function. Receipts stay only as the `read_by` audit trail shown by `peek`. If you add another way to compute unread, it has to use the same predicate as poll.
+
+## Waking on file changes
+
+The doorbell used to read its flag every 2 seconds. It now sleeps on file-change notifications from the OS (`src/watch.rs`, shared with `agent-bus wait`, see [wake.md](wake.md)) and looks when one arrives. A notification only means "look now": the flag content, or for a pool doorbell the db count, still decides whether to ring.
+
+An external doorbell watches its flag, its `watcher.pid` lock and the pool's `<alias>.master` marker (all rewritten in place, so watched as files), the `inbox/<team>/` dir for files being created, and the dir its own binary lives in. A pool doorbell (`--session <id>`) watches the session's pool flag and lock, the pool dir `inbox/<team>~<alias>/`, `inbox/<team>/` (a ticket reply from an older agent-bus creates its own flag there), and the binary's dir. A dir that doesn't exist yet is watched through its nearest existing parent.
+
+So mail rings within tens of milliseconds, a takeover ends the old watcher as soon as the lock is rewritten, a master swap fences off the external doorbell at once, and an install by rename stops a doorbell running the old binary right away.
+
+Without any change it still looks every 30 seconds. That bounds the heartbeat (written at most every 60 s, so every 60 to 90 s while idle) and the stale binary check, which a missed notification would otherwise delay. kqueue covers macOS and the BSDs, inotify covers Linux. On any other platform, or when setup fails at runtime (out of file descriptors, a filesystem without notifications), the doorbell goes back to the 2 second tick.
 
 ## Rules that keep it healthy
 
