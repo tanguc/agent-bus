@@ -513,6 +513,14 @@ fn announce(conn: &Connection, pool: &str, body: String) {
 }
 
 fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value>> {
+    let out = immediate(conn, || drain_locked(conn, pool, sid))?;
+    write_pool_flag(conn, pool, sid);
+    Ok(out)
+}
+
+// sweep, read and advance under one write lock, so two drains of one session can't
+// both return the same rows
+fn drain_locked(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value>> {
     sweep_tickets(conn, pool)?;
     let last = cursor(conn, pool, sid);
     let mut stmt = conn.prepare(&format!(
@@ -552,11 +560,7 @@ fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value
     }
     let top = out.iter().filter(|m| m["channel"] == "pool").filter_map(|m| m["id"].as_i64()).max();
     if let Some(top) = top.filter(|t| *t > last) {
-        conn.execute(
-            "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(team, alias) DO UPDATE SET last_id=?3",
-            params![pool, sid, top],
-        )?;
+        advance_cursor(conn, pool, sid, top)?;
     }
     let now = now_ms();
     for m in out.iter().filter(|m| m["channel"] == "ticket") {
@@ -565,7 +569,9 @@ fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value
             params![pool, m["id"].as_i64().unwrap_or(0), now],
         )?;
     }
-    write_pool_flag(conn, pool, sid);
+    // receipts for pool and ticket mail too, so read_by and delivery audits cover it
+    let ids: Vec<i64> = out.iter().filter_map(|m| m["id"].as_i64()).collect();
+    write_receipts(conn, &ids, pool, sid)?;
     Ok(out)
 }
 

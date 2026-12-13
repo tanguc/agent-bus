@@ -654,36 +654,24 @@ fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqli
 }
 
 fn tool_poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Value> {
-    mark_seen(conn, team, alias)?;
-    let last = read_cursor(conn, team, alias)?;
-    let mut stmt = conn.prepare(&format!(
-        "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
-         FROM messages WHERE {} ORDER BY id",
-        MAILBOX_WHERE
-    ))?;
-    let msgs: Vec<Value> = stmt
-        .query_map(params![team, alias, last], row_to_msg)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    if let Some(lastmsg) = msgs.last() {
-        let newlast = lastmsg["id"].as_i64().unwrap();
-        conn.execute(
-            "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(team, alias) DO UPDATE SET last_id=?3",
-            params![team, alias, newlast],
-        )?;
-    }
-
-    // write receipts for all delivered messages
-    drop(stmt);
-    for msg in &msgs {
-        let mid = msg["id"].as_i64().unwrap_or(0);
-        conn.execute(
-            "INSERT OR IGNORE INTO receipts(message_id, reader_team, reader_alias, read_at) \
-             VALUES(?1, ?2, ?3, ?4)",
-            params![mid, team, alias, now_ms()],
-        )?;
-    }
+    let msgs = immediate(conn, || {
+        mark_seen(conn, team, alias)?;
+        let last = read_cursor(conn, team, alias)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
+             FROM messages WHERE {} ORDER BY id",
+            MAILBOX_WHERE
+        ))?;
+        let msgs: Vec<Value> = stmt
+            .query_map(params![team, alias, last], row_to_msg)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids: Vec<i64> = msgs.iter().filter_map(|m| m["id"].as_i64()).collect();
+        if let Some(&top) = ids.last() {
+            advance_cursor(conn, team, alias, top)?;
+        }
+        write_receipts(conn, &ids, team, alias)?;
+        Ok(msgs)
+    })?;
 
     // refresh the flag to the post-drain count (0 once caught up), so a watcher
     // that reads the flag sees the drop instead of a stale positive
@@ -695,6 +683,41 @@ fn tool_poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Val
         "count": msgs.len(),
         "messages": msgs,
     }))
+}
+
+// run f in one BEGIN IMMEDIATE transaction, or in the caller's if one is already open.
+// taking the write lock before reading the cursor is what stops two pollers of one
+// mailbox from both reading the same cursor and getting the same messages
+fn immediate<T>(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    if !conn.is_autocommit() {
+        return f();
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let out = f()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+// a cursor only moves forward, whatever order concurrent writers commit in
+fn advance_cursor(conn: &Connection, team: &str, alias: &str, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
+         ON CONFLICT(team, alias) DO UPDATE SET last_id=MAX(last_id, excluded.last_id)",
+        params![team, alias, id],
+    )?;
+    Ok(())
+}
+
+fn write_receipts(conn: &Connection, ids: &[i64], team: &str, alias: &str) -> rusqlite::Result<()> {
+    let now = now_ms();
+    for id in ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO receipts(message_id, reader_team, reader_alias, read_at) \
+             VALUES(?1, ?2, ?3, ?4)",
+            params![id, team, alias, now],
+        )?;
+    }
+    Ok(())
 }
 
 // read-only view — does NOT advance cursor or write receipts

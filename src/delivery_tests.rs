@@ -308,3 +308,167 @@ fn unread_matches_poll_for_pool_and_tickets() {
     assert_eq!(unread_count(&c, "repo", "app") + pool::session_unread(&c, "repo", "app", "m1"), 0);
     as_sid(None);
 }
+
+fn cursor_of(c: &Connection, team: &str, alias: &str) -> i64 {
+    read_cursor(c, team, alias).unwrap()
+}
+
+#[test]
+fn concurrent_pollers_never_share_a_message() {
+    test_home();
+    let d = scratch("pollers");
+    let path = d.join("bus.db");
+    let c = open_db_at(&path).unwrap();
+    tool_register(&c, "infra", "home", &json!({})).unwrap();
+    tool_register(&c, "repo", "app", &json!({})).unwrap();
+    const N: usize = 150;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let sender = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            let c = open_db_at(&path).unwrap();
+            for i in 0..N {
+                tool_send(&c, "infra", "home", &json!({"to": "repo/app", "body": format!("m{}", i)})).unwrap();
+            }
+        })
+    };
+    let watcher = {
+        let (path, stop) = (path.clone(), stop.clone());
+        std::thread::spawn(move || {
+            let c = open_db_at(&path).unwrap();
+            let mut last = 0;
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                let now = cursor_of(&c, "repo", "app");
+                assert!(now >= last, "cursor moved back from {} to {}", last, now);
+                last = now;
+            }
+        })
+    };
+    let pollers: Vec<_> = (0..2)
+        .map(|_| {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let c = open_db_at(&path).unwrap();
+                let mut got = vec![];
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let p = tool_poll(&c, "repo", "app").unwrap();
+                    got.extend(p["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                got
+            })
+        })
+        .collect();
+    sender.join().unwrap();
+    // let the pollers drain what is left
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while unread_count(&c, "repo", "app") > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut all: Vec<i64> = pollers.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    watcher.join().unwrap();
+    let total = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!(total, all.len(), "a message was delivered twice");
+    assert_eq!(all.len(), N, "every message delivered once");
+    drop(c);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn concurrent_pool_drains_never_share_a_message() {
+    test_home();
+    let d = scratch("drains");
+    let path = d.join("bus.db");
+    let c = open_db_at(&path).unwrap();
+    tool_register(&c, "repo", "app", &json!({})).unwrap();
+    for (sid, name) in [("s-send", "talker"), ("s-read", "reader")] {
+        as_sid(Some(sid));
+        pool::tool_pool_join(&c, "repo", "app", &json!({"name": name})).unwrap();
+    }
+    as_sid(None);
+    const N: usize = 120;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let sender = {
+        let path = path.clone();
+        std::thread::spawn(move || {
+            as_sid(Some("s-send"));
+            let c = open_db_at(&path).unwrap();
+            for i in 0..N {
+                pool::send(&c, "repo", "app", &json!({"to": "pool:reader", "body": format!("p{}", i)})).unwrap();
+            }
+        })
+    };
+    let readers: Vec<_> = (0..2)
+        .map(|_| {
+            let (path, stop) = (path.clone(), stop.clone());
+            std::thread::spawn(move || {
+                as_sid(Some("s-read"));
+                let c = open_db_at(&path).unwrap();
+                let mut got = vec![];
+                let mut last = 0;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let p = pool::poll(&c, "repo", "app").unwrap();
+                    got.extend(p["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()));
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    let now = cursor_of(&c, &pool::pool_key("repo", "app"), "s-read");
+                    assert!(now >= last, "pool cursor moved back from {} to {}", last, now);
+                    last = now;
+                }
+                got
+            })
+        })
+        .collect();
+    sender.join().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while pool::session_unread(&c, "repo", "app", "s-read") > 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    let mut all: Vec<i64> = readers.into_iter().flat_map(|h| h.join().unwrap()).collect();
+    let total = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!(total, all.len(), "a pool message was delivered twice");
+    assert_eq!(all.len(), N);
+    drop(c);
+    let _ = fs::remove_dir_all(&d);
+}
+
+#[test]
+fn cursor_never_moves_back() {
+    let c = mem_db();
+    advance_cursor(&c, "t", "a", 10).unwrap();
+    advance_cursor(&c, "t", "a", 4).unwrap();
+    assert_eq!(cursor_of(&c, "t", "a"), 10);
+    advance_cursor(&c, "t", "a", 12).unwrap();
+    assert_eq!(cursor_of(&c, "t", "a"), 12);
+}
+
+#[test]
+fn pool_drain_writes_receipts() {
+    let _g = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let c = mem_db();
+    as_sid(None);
+    tool_register(&c, "repo", "app", &json!({})).unwrap();
+    for (sid, name) in [("r1", "one"), ("r2", "two")] {
+        as_sid(Some(sid));
+        pool::tool_pool_join(&c, "repo", "app", &json!({"name": name})).unwrap();
+    }
+    as_sid(Some("r1"));
+    let s = pool::send(&c, "repo", "app", &json!({"to": "pool:two", "body": "hi"})).unwrap();
+    as_sid(Some("r2"));
+    assert_eq!(pool::poll(&c, "repo", "app").unwrap()["count"], 1);
+    as_sid(None);
+    let n: i64 = c
+        .query_row(
+            "SELECT COUNT(*) FROM receipts WHERE message_id=?1 AND reader_team=?2 AND reader_alias='r2'",
+            params![s["id"].as_i64().unwrap(), pool::pool_key("repo", "app")],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(n, 1);
+}
