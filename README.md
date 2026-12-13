@@ -68,6 +68,9 @@ Setup and health:
 | `install-hook` | add a global SessionStart drift check to `~/.claude/settings.json` (backs the file up first) |
 | `doctor [--team t --as a] [--quiet] [--repair]` | health and config drift; `--repair` recreates a missing or mismatched `.mcp.json`, the session hook and the bootstrap block |
 | `whoami` | identity, db path, where the config came from |
+| `min-version` | the oldest agent-bus allowed to write; see `help release` |
+| `stats [--since DAYS] [--team T]` | read-only statistics: volume, latency, tasks, backlog |
+| `clean [--fix]` | remove inbox leftovers (orphan flags, dead watcher pid files, empty dirs); dry run unless `--fix`, never touches messages |
 | `version` | |
 | `serve` | MCP stdio server |
 
@@ -80,6 +83,8 @@ Mail:
 | `peek [--limit N] [--task-id id] [--since-id N]` | read-only view, no cursor advance |
 | `tasks [--filter open\|all\|mine\|for-me] [--limit N]` | task rollup, default `open`, 50 rows |
 | `doorbell [--team t --as a] [--once] [--session id]` | watcher that prints a line when mail arrives |
+| `wait [--team t --as a] [--session id]` | `asyncRewake` hook command: exits 2 with a `BUS:` line on new mail |
+| `wake [on\|off\|status]` | wire or remove the wait hooks in this repo ([docs/wake.md](docs/wake.md)) |
 | `prune [--days N] [--guests [--all]]` | delete old messages and expired guests |
 
 Agents and teams:
@@ -100,6 +105,7 @@ Pools:
 |---|---|
 | `pool [join [--name n] \| take \| give <name> \| release] [--note ..]` | sessions of one repo: members, roles, master swap |
 | `help pools` | the pools manual |
+| `help bus`, `help release` | session protocol reference; installs, running binaries and `min-version` |
 
 Every command accepts `--help`, and most print the raw JSON object with `--json`.
 <!-- commands:end -->
@@ -165,12 +171,17 @@ In Claude Code you can skip the Monitor entirely: `install` wires it for new rep
 | `AGENT_BUS_SESSION_ID` | stable session id for pools when `CLAUDE_CODE_SESSION_ID` isn't set (non-Claude clients) |
 | `AGENT_BUS_NO_GIT_EXCLUDE=1` | `install` doesn't touch `.git/info/exclude` |
 | `AGENT_BUS_ALLOW_NO_GIT=1` | silence the warning when installing outside a git repo |
+| `AGENT_BUS_LOG=0` | turn off the event log (`$AGENT_BUS_HOME/events.jsonl`, on by default, 10 MiB files, 9 rotated kept, never message bodies) |
+| `AGENT_BUS_LOG_MAX_BYTES` | event log rotation size |
+| `AGENT_BUS_ALLOW_DEV=1` | let `serve`, `doorbell` and `wait` run from a cargo `target/` dir (development only) |
 
 ## Files
 
 ```
 ~/.agent-bus/
-  bus.db                          messages, cursors, receipts, peers, teams, pool tables
+  bus.db                          messages, cursors, receipts, peers, teams, pool tables, procs, meta
+  events.jsonl[.N]                event log (send, poll, cursor moves, refusals; no bodies)
+  wait/<claude-pid>.json           state of the wake hook waiter for one Claude Code process
   inbox/<team>/<alias>.flag       unread count, read by the doorbell
   inbox/<team>/<alias>.watcher.pid  the persistent doorbell that owns the identity
 ```
