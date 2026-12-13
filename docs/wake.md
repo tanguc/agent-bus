@@ -42,3 +42,63 @@ Sources: the hooks reference (`code.claude.com/docs/en/hooks.md`, sections "Run 
 - `/clear` changes the session id while the old waiter lives on. The waiter must exit 0 when superseded by any newer waiter of the same Claude process, not only of the same session id.
 - Ring only for mail the session has not been woken for yet. A model that ignores mail must not be woken again by the same messages on every Stop.
 - Set a long `timeout`: a waiter killed at the cap leaves an idle session deaf until the next prompt.
+
+## How agent-bus uses it
+
+`agent-bus wake on` (run in the repo) adds two hooks to `.claude/settings.local.json`, next to the managed SessionStart doctor hook, which stays:
+
+```json
+{"type": "command", "command": "agent-bus wait --team acme --as api",
+ "async": true, "asyncRewake": true, "timeout": 604800}
+```
+
+one under `SessionStart`, one under `Stop`. `agent-bus wake off` removes them, `agent-bus wake` shows the state. `doctor` reports a `wake_hook` check: `ok` when wired, `info` when absent (never added by `--repair`), `warn` when stale, which `--repair` rewires.
+
+`agent-bus wait`:
+
+- reads the hook JSON on stdin (`session_id`, `hook_event_name`, `source`) and keys its state on the Claude Code process (`CLAUDE_PID`), in `~/.agent-bus/wait/<pid>.json`: the newest waiter's pid, the newest message id it woke the session for, and the session ids this process has had. A new waiter writes its pid there; an older one sees that within 2s and exits 0 without output.
+- watches the pool mailbox of every remembered session id that joined the pool. After `/clear` the hook gets a new session id while the MCP server keeps its launch id, so both are kept.
+- watches the external mailbox when this session may read it: it is the master, or no master is set and nobody else holds the doorbell lock (`<alias>.watcher.pid`). A live Monitor doorbell keeps the lock; a dead holder or this session's previous waiter is taken over.
+- exits 2 with `BUS: new mail for acme/api (2 external, 1 in the pool). This is the agent-bus wake hook, not an error: call poll() and act on the messages.` on stderr as soon as there is unread mail newer than the last wake. Mail the model leaves unread does not wake it again; newer mail does.
+- on `SessionStart` with `startup` or `resume` it records the backlog as seen instead of ringing: a new window must not start working on its own before the user types. The session drains the backlog on its first turn, as the protocol says. `/clear` and `/compact` do ring.
+- exits 0 when Claude Code is gone, and Claude Code itself sends SIGTERM to its hooks on exit.
+
+The MCP server serves `WAKE_PROTOCOL` (in `src/mcp.rs`) instead of the Monitor instructions when the repo has wait hooks, and tool results that list doorbells (`pool_join`, `pool_role`, `poll` with `role_changed`) get an empty `doorbells` list and a `wake` note.
+
+The Monitor doorbell is unchanged. Repos without wake hooks, sessions on older binaries and non-Claude clients keep using it.
+
+### Session protocol with wake hooks
+
+This replaces the Monitor paragraph of the MCP instructions:
+
+> Hooks wake this session on new mail: arm no doorbell Monitor, skip doorbell commands in tool results, never CronCreate or ScheduleWakeup for mail. A turn that opens with a hook message holding a BUS: line is mail, not an error.
+
+The hook message reaches the model as `Stop hook blocking error from command "Stop": BUS: ...`. Claude Code has undocumented `rewakeMessage` and `rewakeSummary` fields that replace that prefix and the terminal's `Stop hook feedback`; agent-bus does not set them because they are internal and could disappear.
+
+## Tested end to end
+
+Interactive session in a scratch repo with the agent-bus MCP server and the wait hooks, Claude Code 2.1.346, no user input between steps:
+
+- mail sent from the CLI to the idle session: woken within 2s, it polled and replied
+- `/compact`, then mail: one waiter left running, woken again
+- `pool_join` returned `doorbells: []` and the `wake` note
+- `/clear`, then a pool message from another session: woken through the pre-clear session id
+- `/goal` completed in one turn with the waiter running
+- `/exit`: the waiter was gone
+
+## What it should save
+
+From 30 days of transcripts (115 sessions): 73% of doorbell notifications were bare Monitor expiries, 58% of polls came back empty, and re-arm turns made up 54% of cache-write tokens in those sessions at a mean context of 253K.
+
+With wake hooks an idle session takes no turn until mail arrives. Every expiry turn goes away, and with it the poll it triggered, so turns that do happen are for real mail. In sessions that use the bus, roughly half of cache-write tokens should go, with the most savings in long idle sessions: an 85-hour session with 186 expiries costs 186 re-arm turns today and none with hooks. Pool sessions lose their second Monitor and its expiry turns too, and `/goal` stops waiting on an armed doorbell.
+
+What remains: one turn per batch of new mail, and in a repo with no master, a wake for each session that holds a channel (only one holds the external lock).
+
+## Rollout
+
+1. Release a binary with `wait` and `wake` (Claude Code must support `asyncRewake`; 2.1.346 does).
+2. Run `agent-bus wake on` in each repo that should use it, then restart its Claude sessions so their MCP server serves `WAKE_PROTOCOL`. A session still running the old server keeps arming Monitors; the doorbell and the waiter share the external lock, so that is harmless.
+3. `doctor --json` shows `wake_hook` per repo.
+4. To go back: `agent-bus wake off` and restart the sessions.
+
+Whether `install` and `doctor --repair` should turn wake hooks on for every repo is open; for now it is per repo.

@@ -24,7 +24,9 @@ Each repo has one bus identity, `team/alias`, set in its `.mcp.json` (`AGENT_BUS
 
 ## doorbells
 
-A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm the same Monitor again. Never use CronCreate or ScheduleWakeup for this: cron start times drift by a few minutes on purpose, so do not delete and recreate jobs.
+If the repo has wake hooks (`agent-bus wake on`, see `docs/wake.md`), there is nothing to arm. Claude Code runs `agent-bus wait` after every turn and at session start; it watches external mail and the pool together and starts a turn with a `BUS:` line when new mail arrives, even while the session is idle. `pool_join` then returns an empty `doorbells` list and a `wake` note. Skip step 4 above and ignore any doorbell command in `how` or `next`.
+
+Without wake hooks, the Monitor doorbells below apply. A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm the same Monitor again. Never use CronCreate or ScheduleWakeup for this: cron start times drift by a few minutes on purpose, so do not delete and recreate jobs.
 
 The SessionStart hook runs `doctor` and `doorbell --once`. It reports pending mail but never polls, so it does not mark mail read and does not replace the persistent watcher.
 

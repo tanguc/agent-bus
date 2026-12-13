@@ -1596,7 +1596,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "poll",
-            "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
+            "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires (repos without wake hooks). Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
             "inputSchema": {"type":"object","properties":{
                 "ack": {"type":"string","description":"optional, ignored — reserved; lets clients emit a well-formed arg"}
             }}

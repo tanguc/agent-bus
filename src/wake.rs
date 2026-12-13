@@ -359,7 +359,7 @@ pub(crate) fn annotate(name: &str, out: &mut Value) {
     if out.get("doorbells").is_some() {
         out["doorbells"] = json!([]);
     }
-    out["wake"] = json!("this repo wakes sessions with agent-bus wait hooks: arm no doorbell Monitor and skip any doorbell command below");
+    out["wake"] = json!("this repo wakes sessions with agent-bus wait hooks: arm no doorbell Monitor and ignore the doorbell commands in how and next");
 }
 
 // agent-bus wake [on|off|status]: wire the wait hooks into this repo

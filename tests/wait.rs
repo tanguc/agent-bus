@@ -84,7 +84,7 @@ fn kill(mut c: Child) {
 
 // a stand-in for the Claude Code process: alive until killed
 fn fake_claude() -> Child {
-    Command::new("sleep").arg("600").spawn().unwrap()
+    Command::new("sleep").arg("120").spawn().unwrap()
 }
 
 fn setup() -> Bus {
