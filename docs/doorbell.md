@@ -30,7 +30,7 @@ Early installs put `agent-bus poll` in the SessionStart hook. The poll drained t
 
 ### Hand-rolled watchers rang falsely or missed mail
 
-Two shell watchers failed in opposite ways. A watcher on flag mtime fired on every poll, because poll rewrites the flag even when the count goes 1 to 0, so each poll re-triggered a poll that found nothing. A watcher on flag content took its baseline from the value at startup. A message that arrived just before it started left the flag at 1, the baseline was already 1, and `current > last` never held, so the message sat unread until a manual poll.
+Two shell watchers failed in opposite ways. A watcher on flag mtime fired on every poll, because poll rewrites the flag even when the count goes 1 to 0, so each poll re-triggered a poll that found nothing. A watcher on flag content took its baseline from the value at startup. A message that arrived right before it started left the flag at 1, the baseline was already 1, and `current > last` never held, so the message sat unread until a manual poll.
 
 The native doorbell therefore rings once at startup when the flag is already positive, then only on increases. Use `agent-bus doorbell --team t --as a` instead of a custom watcher.
 
