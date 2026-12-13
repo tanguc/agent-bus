@@ -590,6 +590,11 @@ fn install_claude(repo: &str, team: &str, alias: &str, exe: &str) {
 
     enable_mcp_setting(repo);
     wire_session_hook(repo, team, alias);
+    // new repos get the wake hooks: claude code wakes the session on mail, no monitor
+    match crate::wake::set_hooks(Path::new(repo), team, alias, true) {
+        Ok(_) => println!("wired the agent-bus wake hooks (undo with `agent-bus wake off`)"),
+        Err(e) => eprintln!("warning: could not wire the wake hooks: {} (run `agent-bus wake on` later)", e),
+    }
     if std::env::var("AGENT_BUS_NO_GIT_EXCLUDE").is_err() {
         if let Ok(canon) = PathBuf::from(repo).canonicalize() { add_git_excludes(&canon); }
     }

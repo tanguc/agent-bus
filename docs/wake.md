@@ -97,7 +97,7 @@ What remains: one turn per batch of new mail, and in a repo with no master, a wa
 ## Rollout
 
 1. Release a binary with `wait` and `wake` (Claude Code must support `asyncRewake`; 2.1.346 does).
-2. Run `agent-bus wake on` in each repo that should use it, then restart its Claude sessions so their MCP server serves `WAKE_PROTOCOL`. A session still running the old server keeps arming Monitors; the doorbell and the waiter share the external lock, so that is harmless.
+2. `install` wires the hooks for new repos. In existing repos run `agent-bus wake on`, then restart its Claude sessions so their MCP server serves `WAKE_PROTOCOL`. A session still running the old server keeps arming Monitors; the doorbell and the waiter share the external lock, so that is harmless.
 3. `doctor --json` shows `wake_hook` per repo.
 4. To go back: `agent-bus wake off` and restart the sessions.
 
