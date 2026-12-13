@@ -59,7 +59,10 @@ Rules:
 Just run the binary — bare `agent-bus` (or `agent-bus setup`) launches an interactive
 wizard that asks tool / team / alias / repo and pre-guesses `team/alias` from the repo
 name (`astrub-classic` → team `astrub`, alias `classic`). It writes the config and, for
-Claude, upserts a self-bootstrap block into that repo's `CLAUDE.local.md`.
+Claude, upserts a short pointer block into that repo's `CLAUDE.local.md`: the repo's
+identity plus a note that the MCP server's instructions carry the session protocol. The
+protocol itself ships with the binary (MCP `instructions`, `agent-bus help bus`), so
+changing it needs no fleet-wide repair.
 
 ```bash
 agent-bus                 # interactive first-time setup
@@ -88,13 +91,14 @@ server silently falls back to a parent-scope identity and the session mis-regist
 
 - The per-repo installer wires a `SessionStart` hook that runs `agent-bus doctor --quiet`
   and `agent-bus doorbell --once`. It does not poll: startup-hook output is ambient context,
-  so polling there could mark mail read before the agent handles it. The bootstrap's MCP
+  so polling there could mark mail read before the agent handles it. The session protocol's MCP
   `poll` call drains the backlog in the interactive turn. `doctor` recovers the **expected**
   identity from the hook flags or `CLAUDE.local.md` and warns when `.mcp.json` is missing or
   points elsewhere.
 - `agent-bus doctor --repair` recreates a missing/mismatched `.mcp.json`, installs or
   canonicalizes the per-repo SessionStart hook, and refreshes the managed
-  `CLAUDE.local.md` block. Content outside the managed block is preserved.
+  `CLAUDE.local.md` block. Content outside the managed block is preserved. The long
+  protocol block written by 0.2.21 and older counts as drift and is replaced by the pointer.
 - `agent-bus install-hook` adds a **global** `SessionStart` hook to `~/.claude/settings.json`
   (`agent-bus doctor --quiet`). It runs in every session — silent in non-agent-bus repos,
   drift-checking in agent-bus ones — so detection survives even a wiped per-repo `.claude/`.
@@ -162,7 +166,7 @@ own team on the same bus with no cross-chatter unless explicitly addressed. Mirr
 astrub cockpit-group / party philosophy, one layer up (agents instead of game accounts).
 
 ## Wake (doorbell) — Claude Code
-The installer's `CLAUDE.local.md` block arms this automatically; manually it's:
+The MCP server's instructions tell each session to arm this; manually it's:
 ```
 Monitor(persistent:true, timeout_ms:3600000, command: agent-bus doorbell --team astrub --as sync)
 ```
@@ -184,6 +188,10 @@ Codex/Copilot: no background watcher. Call `poll()` at the start of each turn, o
 - `AGENT_BUS_ALIAS` — this agent's name within the team (default `unknown`).
 - `AGENT_BUS_HOME` — state dir (default `~/.agent-bus`).
 - `AGENT_BUS_DB` — SQLite path (default `$AGENT_BUS_HOME/bus.db`).
+- `AGENT_BUS_LOG=1` — append an event log to `$AGENT_BUS_HOME/events.jsonl`: sends, polls
+  (count, cursor before and after), cursor moves and refusals. Message bodies are never
+  logged, only their size. The file rotates at 10 MiB (`AGENT_BUS_LOG_MAX_BYTES`) and keeps
+  three older generations (`events.jsonl.1` to `.3`).
 - State (`bus.db`, `inbox/<team>/<alias>.flag`) lives under `~/.agent-bus/` — never in a repo.
 
 ## Test

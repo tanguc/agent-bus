@@ -182,6 +182,33 @@ mod tests {
         assert!(serve_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
     }
 
+    // lives here rather than in main.rs tests: the pointer replaced the long block
+    #[test]
+    fn old_long_bootstrap_is_drift_and_repair_keeps_notes_and_identity() {
+        let dir = std::env::temp_dir().join(format!("ab-ptr-{}", crate::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CLAUDE.local.md");
+        let old = include_str!("../tests/fixtures/bootstrap-0.2.21.md");
+        std::fs::write(&path, format!("# notes above\nkeep me\n\n{}\n## notes below\nidentity `wrong/one` in a note\n", old.trim_end())).unwrap();
+
+        assert_eq!(crate::discover_identity(&dir), Some(("astrub".into(), "client".into())));
+        assert!(!crate::bootstrap_is_canonical(&dir, "astrub", "client"));
+        assert!(crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());
+        assert!(crate::bootstrap_is_canonical(&dir, "astrub", "client"));
+
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.starts_with("# notes above\nkeep me\n"));
+        assert!(now.ends_with("## notes below\nidentity `wrong/one` in a note\n"));
+        assert!(!now.contains("Monitor("));
+        assert_eq!(now.matches(crate::BLOCK_START).count(), 1);
+        assert!(now.contains("run /mcp"));
+        assert_eq!(crate::discover_identity(&dir), Some(("astrub".into(), "client".into())));
+        let block = crate::bootstrap_block("astrub", "client");
+        assert!(block.split_whitespace().count() < 50, "pointer is {} words", block.split_whitespace().count());
+        assert!(!crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     #[test]
     fn help_serves_the_bus_topic() {
         let v = crate::pool::tool_help(&json!({"topic": "bus"}));
