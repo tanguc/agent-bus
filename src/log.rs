@@ -1,5 +1,5 @@
 // append-only JSONL event log under the bus home, so a lost or late delivery can
-// be traced after the fact. opt-in with AGENT_BUS_LOG=1. message bodies are never
+// be traced after the fact. on by default, AGENT_BUS_LOG=0 turns it off. bodies are never
 // written, only their size.
 //
 // several processes (one MCP server per session, CLI, doorbells) append to the
@@ -14,7 +14,8 @@ use std::io::Write;
 use std::path::PathBuf;
 
 const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
-const KEEP: u32 = 3;
+// current file plus 9 rotated ones: about 100 MiB at the default cap
+const KEEP: u32 = 9;
 
 // tests log to a per-thread dir, so parallel tests that send and poll, or that
 // repoint AGENT_BUS_HOME, cannot mix their events into another test's file
@@ -26,7 +27,7 @@ thread_local! {
 
 #[cfg(not(test))]
 pub(crate) fn enabled() -> bool {
-    matches!(std::env::var("AGENT_BUS_LOG").as_deref(), Ok("1") | Ok("true") | Ok("on"))
+    !matches!(std::env::var("AGENT_BUS_LOG").as_deref(), Ok("0") | Ok("false") | Ok("off"))
 }
 
 #[cfg(test)]
@@ -194,10 +195,10 @@ mod tests {
     }
 
     #[test]
-    fn rotates_at_the_cap_and_keeps_three_generations() {
+    fn rotates_at_the_cap_and_keeps_keep_generations() {
         let home = log_to_temp();
         TEST_MAX.with(|m| m.set(400));
-        for i in 0..60 {
+        for i in 0..200 {
             event("send", json!({"n": i, "pad": "x".repeat(40)}));
         }
         let cur = fs::read_to_string(path()).unwrap();
@@ -211,7 +212,7 @@ mod tests {
             let v: Value = serde_json::from_str(line).unwrap();
             assert_eq!(v["event"], "send");
         }
-        assert!(cur.contains("\"n\":59"));
+        assert!(cur.contains("\"n\":199"));
         let p = path();
         stop(&home);
         event("send", json!({"n": 60}));
