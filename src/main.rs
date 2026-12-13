@@ -22,6 +22,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod hygiene;
+mod log;
+mod mcp;
 mod pool;
 mod stats;
 #[cfg(test)]
@@ -908,7 +910,12 @@ fn identity_from_settings(cwd: &Path) -> Option<(String, String)> {
 }
 
 fn identity_from_bootstrap(cwd: &Path) -> Option<(String, String)> {
-    let s = fs::read_to_string(cwd.join("CLAUDE.local.md")).ok()?;
+    let file = fs::read_to_string(cwd.join("CLAUDE.local.md")).ok()?;
+    // prefer our managed block, so a user note mentioning an identity cannot win
+    let s = match file.find(BLOCK_START) {
+        Some(b) => &file[b..],
+        None => file.as_str(),
+    };
     let i = s.find("identity `")?;
     let rest = &s[i + "identity `".len()..];
     let end = rest.find('`')?;
@@ -1261,6 +1268,7 @@ fn list_aliases(conn: &Connection, team: &str) -> Vec<String> {
 }
 
 fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Value) -> Value {
+    let before = (log::enabled() && name == "poll").then(|| log::cursors(conn, team, alias));
     let r: rusqlite::Result<Value> = match name {
         "guest"             => tool_guest(conn, team, alias, args),
         "register" if args["ephemeral"].as_bool().unwrap_or(false)
@@ -1286,10 +1294,12 @@ fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Valu
         "rename-team"       => tool_rename_team(conn, args["from"].as_str().unwrap_or(""), args["to"].as_str().unwrap_or("")),
         _ => return json!({"ok": false, "error": format!("unknown tool: {}", name)}),
     };
-    match r {
+    let out = match r {
         Ok(v)  => v,
         Err(e) => json!({"ok": false, "error": e.to_string()}),
-    }
+    };
+    log::tool(conn, team, alias, name, args, &out, before.as_ref());
+    out
 }
 
 // ---------------------------------------------------------------- pretty CLI output
@@ -1573,7 +1583,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message. to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. A message that ends with a reply line gives a ticket address ('team/alias~t-<id>'); send your answer there, once. Anything sent after the first reply goes to the sender's repo instead. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
+            "description": "Send a message: the text goes in body (there is no message parameter). to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. A message that ends with a reply line gives a ticket address ('team/alias~t-<id>'); send your answer there, once. Anything sent after the first reply goes to the sender's repo instead. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
             "inputSchema": {"type":"object","required":["to","body"],"properties":{
                 "to":      {"type":"string"},
                 "body":    {"type":"string"},
@@ -1584,7 +1594,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "poll",
-            "description": "Fetch new messages since last poll; advances cursor. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
+            "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
             "inputSchema": {"type":"object","properties":{
                 "ack": {"type":"string","description":"optional, ignored — reserved; lets clients emit a well-formed arg"}
             }}
@@ -1608,7 +1618,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "peers",
-            "description": "List agents in my team (default), a named team, or everyone (team='*'). unread=true adds unread count per peer.",
+            "description": "List agents in my team (default), a named team, or everyone (team='*'). unread=true adds unread count per peer. Agents join at any time, so an earlier roster is stale: re-call with team='*' before deciding a peer is absent. Mail to an identity nobody holds yet is delivered once an agent registers under it.",
             "inputSchema": {"type":"object","properties":{
                 "team":   {"type":"string","description":"team name or '*' for all"},
                 "unread": {"type":"boolean","description":"include unread message count per peer"}
@@ -1625,7 +1635,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "pool_join",
-            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set; the repo behaves like before pools). Call again after the user renames the session.",
+            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set; the repo behaves like before pools). Arm every command in doorbells (the server instructions say how). Call again after the user renames the session.",
             "inputSchema": {"type":"object","properties":{
                 "name": {"type":"string","description":"optional fixed name; overrides the session title until another name is given"}
             }}
@@ -1646,9 +1656,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "help",
-            "description": "The agent-bus manual for a topic (default: pools). Errors point at it with read: agent-bus help pools#<section>.",
+            "description": "The agent-bus manual for a topic (default: pools). bus: the session protocol in full (start, doorbells, addressing, tickets, peers). pools: master/worker roles and errors. Errors point at it with read: agent-bus help pools#<section>.",
             "inputSchema": {"type":"object","properties":{
-                "topic": {"type":"string","description":"pools"}
+                "topic": {"type":"string","description":"bus or pools"}
             }}
         },
         {
@@ -1670,11 +1680,12 @@ fn handle(conn: &Connection, team: &mut String, alias: &mut String, req: &Value)
     let params = &req["params"];
     match method {
         "initialize" => {
-            let proto = params["protocolVersion"].as_str().unwrap_or("2025-06-18");
+            let proto = mcp::negotiate(params["protocolVersion"].as_str());
             Some(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion": proto,
                 "capabilities":    {"tools":{}},
-                "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")}
+                "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")},
+                "instructions":    mcp::instructions(team, alias)
             }}))
         }
         "notifications/initialized" | "initialized" => None,
@@ -1725,11 +1736,7 @@ fn serve() {
         };
         let line = line.trim();
         if line.is_empty() { continue; }
-        let req: Value = match serde_json::from_str(line) {
-            Ok(v)  => v,
-            Err(_) => continue,
-        };
-        if let Some(resp) = handle(&conn, &mut team, &mut alias, &req) {
+        if let Some(resp) = mcp::respond(line, |req| handle(&conn, &mut team, &mut alias, req)) {
             let _ = writeln!(out, "{}", resp);
             let _ = out.flush();
         }
@@ -3024,57 +3031,19 @@ fn print_copilot(team: &str, alias: &str, exe: &str) {
     println!("Then call poll() at the start of each turn (Copilot has no background watcher).");
 }
 
-// a raw string keeps the indentation that nests the markdown lists
 fn bootstrap_block(team: &str, alias: &str) -> String {
     BOOTSTRAP.replace("{team}", team).replace("{alias}", alias)
 }
 
+// only a pointer: the protocol itself ships as the MCP server's instructions, so
+// changing it no longer needs a fleet-wide doctor --repair. the identity line must
+// keep the exact `identity `team/alias`` form identity_from_bootstrap parses.
+// any older, longer block counts as drift and doctor --repair swaps it for this one
 const BOOTSTRAP: &str = r#"<!-- agent-bus-bootstrap -->
 ## agent-bus (cross-session coordination)
-This repo has the `agent-bus` MCP server, identity `{team}/{alias}`. Several Claude sessions
-can run in this repo (or its worktrees) at once: they share that identity through a pool.
-At session start:
-1. Call `mcp__agent-bus__register` with a short capability card.
-2. Call `mcp__agent-bus__pool_join`. It returns your name in the pool, your role and the
-   exact doorbell commands to arm:
-   - master: you handle the repo's external mail. Two doorbells: external and pool.
-   - worker: another session is master. You only see the pool. One doorbell.
-   - unassigned: no master is set and the repo works as before pools. Arm the pool
-     doorbell, and the external one unless another session here already runs it.
-3. Call `mcp__agent-bus__poll` to drain any backlog accumulated during the restart gap.
-4. Arm each doorbell command `pool_join` returned, one Monitor each:
-   ```
-   Monitor(persistent:true, timeout_ms:1800000, command: <doorbell command from pool_join>)
-   ```
-   If `pool_join` fails with `no_session`, arm the external doorbell instead:
-   `agent-bus doorbell --team {team} --as {alias}`.
-   A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm
-   the same Monitor once more. Never use CronCreate or ScheduleWakeup for this: cron
-   start times drift by a few minutes on purpose, so do not delete and recreate jobs.
-   The SessionStart hook runs doctor + `doorbell --once`, but never polls or marks
-   mail read. It checks pending mail without replacing the persistent watcher.
-5. On a `BUS:` or `POOL:` ping, call `mcp__agent-bus__poll` and act on the messages. Each
-   message has a channel: external (repo mail), pool (another session here) or ticket
-   (the one reply to a question you sent as a worker).
-6. Never call `mcp__agent-bus__pool_role` unless the user explicitly asks for it in this
-   session ("become master", "give master to api"). Never pick a master yourself.
-7. If `poll` returns `role_changed`, your role just changed: follow its `next` list. Every
-   refusal carries `why`, `next` and `read`: do what `next` says, or call
-   `mcp__agent-bus__help` for the manual.
-8. Send with `mcp__agent-bus__send`: to="alias" (same team), "team/alias" (cross-team),
-   "team:{team}" (broadcast), "pool:<name>" or "pool:*" (sessions of this repo). A message
-   that ends with a reply line gives a ticket address (`team/alias~t-<id>`): answer there,
-   once. As a worker, your external sends get such a line and the reply comes back to you.
-9. After the user renames this session, call `pool_join` again so the pool sees the name.
-10. `mcp__agent-bus__pool` lists the sessions here and their roles; `mcp__agent-bus__peers`
-    your team roster (team:"*" = everyone); `mcp__agent-bus__peek` read-only history;
-    `mcp__agent-bus__tasks` task rollup.
-11. Agents join at any time, so your roster is always stale. Before concluding a peer
-    does not exist, re-call `peers` with team:"*", never answer from an earlier roster.
-    If the user names a peer you have not seen, re-check first, then send anyway: mail to
-    a not-yet-registered identity is delivered once that agent registers under it. A
-    `send` reply carrying `recipient_registered: false` means the alias may be a typo:
-    compare it against `known_peers` in the same reply before retrying.
+This repo has the `agent-bus` MCP server, identity `{team}/{alias}`.
+The agent-bus MCP server instructions describe the session protocol; `help(topic: "bus")` has the details.
+If the agent-bus tools are missing, run /mcp.
 <!-- /agent-bus-bootstrap -->"#;
 
 // ---------------------------------------------------------------- arg parsing
@@ -3083,23 +3052,118 @@ At session start:
 // valueless flags must not swallow the next token, or `--unread foo` eats `foo`
 const BOOL_FLAGS: &[&str] = &["json", "help", "h", "unread", "no-interactive", "force", "fix", "quiet", "repair", "once", "all", "guests", "ephemeral"];
 
+#[cfg(test)]
 fn parse_args(args: &[String]) -> (HashMap<String, String>, Vec<String>) {
+    let (m, pos, _) = parse_args_checked(args);
+    (m, pos)
+}
+
+#[derive(Debug, PartialEq)]
+enum ArgErr { Repeated(String), MissingValue(String), BoolWithValue(String) }
+
+// a flag that takes a value always eats the next token, even one starting with
+// `--`, so `send --body "--x"` sends "--x" instead of body="true". `--flag=value`
+// works too. problems are collected, not fatal here: main reports them after
+// guard() so an unknown flag still gets the unknown-flag message first
+fn parse_args_checked(args: &[String]) -> (HashMap<String, String>, Vec<String>, Vec<ArgErr>) {
     let mut m = HashMap::new();
     let mut pos = Vec::new();
+    let mut errs = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if let Some(key) = args[i].strip_prefix("--") {
-            let takes_value = !BOOL_FLAGS.contains(&key)
-                && i + 1 < args.len()
-                && !args[i + 1].starts_with("--");
-            let val = if takes_value { i += 1; args[i].clone() } else { "true".into() };
-            m.insert(key.to_string(), val);
+        if let Some(raw) = args[i].strip_prefix("--") {
+            let (key, inline) = match raw.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (raw, None),
+            };
+            let val = if BOOL_FLAGS.contains(&key) {
+                if inline.is_some() { errs.push(ArgErr::BoolWithValue(key.into())); }
+                "true".to_string()
+            } else if let Some(v) = inline {
+                v
+            } else if i + 1 < args.len() {
+                i += 1;
+                args[i].clone()
+            } else {
+                errs.push(ArgErr::MissingValue(key.into()));
+                "true".to_string()
+            };
+            if m.insert(key.to_string(), val).is_some() {
+                errs.push(ArgErr::Repeated(key.into()));
+            }
         } else {
             pos.push(args[i].clone());
         }
         i += 1;
     }
-    (m, pos)
+    (m, pos, errs)
+}
+
+fn report_arg_errors(cmd: &str, errs: &[ArgErr]) {
+    let Some(e) = errs.first() else { return };
+    match e {
+        ArgErr::Repeated(k) => {
+            eprintln!("error: flag `--{}` given more than once for `agent-bus {}`", k, cmd);
+            eprintln!("       pass it once; repeated flags are not merged");
+        }
+        ArgErr::MissingValue(k) => {
+            eprintln!("error: flag `--{}` for `agent-bus {}` needs a value", k, cmd);
+            eprintln!("       try `agent-bus {} --help`", cmd);
+        }
+        ArgErr::BoolWithValue(k) => {
+            eprintln!("error: flag `--{}` for `agent-bus {}` takes no value", k, cmd);
+            eprintln!("       pass `--{}` alone", k);
+        }
+    }
+    std::process::exit(2);
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    fn parse(s: &[&str]) -> (HashMap<String, String>, Vec<String>, Vec<ArgErr>) {
+        parse_args_checked(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn value_flags_take_a_dash_dash_value() {
+        let (f, p, e) = parse(&["--to", "b", "--body", "--x"]);
+        assert_eq!(f["body"], "--x");
+        assert_eq!(f["to"], "b");
+        assert!(p.is_empty() && e.is_empty());
+        let (f, _, e) = parse(&["--body=--x", "--to=a=b"]);
+        assert_eq!(f["body"], "--x");
+        assert_eq!(f["to"], "a=b");
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn repeated_flag_is_an_error() {
+        let (f, _, e) = parse(&["--body", "a", "--body", "b"]);
+        assert_eq!(e, vec![ArgErr::Repeated("body".into())]);
+        assert_eq!(f["body"], "b");
+        let (_, _, e) = parse(&["--json", "--json"]);
+        assert_eq!(e, vec![ArgErr::Repeated("json".into())]);
+    }
+
+    #[test]
+    fn bool_flags_do_not_eat_the_next_token() {
+        let (f, p, e) = parse(&["--unread", "extra", "--force", "--team", "t"]);
+        assert_eq!(f["unread"], "true");
+        assert_eq!(f["force"], "true");
+        assert_eq!(f["team"], "t");
+        assert_eq!(p, vec!["extra".to_string()]);
+        assert!(e.is_empty());
+        let (_, _, e) = parse(&["--json=yes"]);
+        assert_eq!(e, vec![ArgErr::BoolWithValue("json".into())]);
+    }
+
+    #[test]
+    fn trailing_value_flag_needs_a_value() {
+        let (_, _, e) = parse(&["--to", "b", "--body"]);
+        assert_eq!(e, vec![ArgErr::MissingValue("body".into())]);
+    }
 }
 
 // reject typo'd flags and stray arguments rather than acting on a wrong target
@@ -3163,6 +3227,7 @@ fn usage() -> &'static str {
      \x20                            --session watches one session's pool mailbox\n\
      pool [join [--name n] | take | give <name> | release] [--note ..]\n\
      \x20                            sessions of one repo: members, roles, master swap\n\
+     help bus                      session protocol reference (start, doorbells, sending)\n\
      help pools                    manual for pools (master/worker, tickets, errors)\n\
      prune [--days N] [--guests [--all]]\n\
      peers [--team t|*] [--unread]\n\
@@ -3199,14 +3264,14 @@ fn main() {
 
     let argv: Vec<String> = std::env::args().collect();
     let cmd = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-    let (flags, pos) = parse_args(&argv[2.min(argv.len())..]);
+    let (flags, pos, arg_errs) = parse_args_checked(&argv[2.min(argv.len())..]);
 
     // --help anywhere wins, before any command runs or any prompt opens
     if cmd == "help" && pos.first().is_some() {
         let v = pool::tool_help(&json!({"topic": pos[0]}));
         match v["text"].as_str() {
             Some(t) => println!("{}", t),
-            None => { eprintln!("error: no help topic `{}` (try: agent-bus help pools)", pos[0]); std::process::exit(2); }
+            None => { eprintln!("error: no help topic `{}` (try: agent-bus help bus, agent-bus help pools)", pos[0]); std::process::exit(2); }
         }
         return;
     }
@@ -3232,6 +3297,7 @@ fn main() {
     if !matches!(cmd, "" | "setup" | "version" | "--version" | "-V") {
         let (allowed, max_pos) = spec(cmd);
         guard(cmd, &flags, &pos, allowed, max_pos);
+        report_arg_errors(cmd, &arg_errs);
     }
 
     match cmd {
@@ -4037,7 +4103,7 @@ mod tests {
         assert!(bootstrap_is_canonical(&dir, "astrub", "client"));
         let first = std::fs::read_to_string(&path).unwrap();
         assert!(first.contains("local notes"));
-        assert!(first.contains("agent-bus doorbell --team astrub --as client"));
+        assert!(first.contains("identity `astrub/client`"));
         assert!(!first.contains("while true; do stat"));
         assert!(!refresh_bootstrap(&dir, "astrub", "client").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);

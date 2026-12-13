@@ -1,0 +1,218 @@
+// MCP stdio plumbing kept out of main.rs: the session protocol served as
+// `instructions`, protocol version negotiation and the per-line JSON-RPC guard
+// (parse errors, invalid requests, panics)
+
+use serde_json::{json, Value};
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
+// newest first; the first entry is what an unknown client version gets back
+pub(crate) const SUPPORTED_PROTOCOLS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
+
+pub(crate) fn negotiate(client: Option<&str>) -> &'static str {
+    client
+        .and_then(|c| SUPPORTED_PROTOCOLS.iter().find(|v| **v == c).copied())
+        .unwrap_or(SUPPORTED_PROTOCOLS[0])
+}
+
+// the session protocol Claude Code injects into the system prompt under
+// "MCP Server Instructions". it replaces the long CLAUDE.local.md bootstrap, so a
+// protocol change ships with the binary instead of a fleet-wide doctor --repair.
+// keep it short: it is loaded on every turn of every session.
+const PROTOCOL_HEAD: &str = "agent-bus links Claude Code sessions. This server is {team}/{alias}; sessions in this repo share it through a pool.
+At session start: register (short capability card), pool_join, then poll to drain the backlog.
+";
+
+// TODO(wake): replace this slot with WAKE_PROTOCOL when the async-hook wake lands
+const DOORBELL_PROTOCOL: &str = "Arm each doorbell command pool_join returns as Monitor(persistent:true, timeout_ms:1800000, command:<cmd>). If pool_join fails with no_session, arm `agent-bus doorbell --team {team} --as {alias}`. On a Monitor expiry notice, poll once and arm it again; never CronCreate or ScheduleWakeup.
+";
+
+const PROTOCOL_TAIL: &str = "On a BUS: or POOL: ping, call poll and act on the messages. If poll returns role_changed, follow its next list; refusals carry why, next and read.
+Never call pool_role unless the user asks for it in this session.
+send takes `to` and `body` (not `message`). A message ending in a reply line gives a ticket address: answer there, once.
+Agents join at any time: re-check peers(team:\"*\") before deciding one is absent.
+Reference: help(topic:\"bus\"), help(topic:\"pools\").";
+
+pub(crate) fn instructions(team: &str, alias: &str) -> String {
+    [PROTOCOL_HEAD, DOORBELL_PROTOCOL, PROTOCOL_TAIL]
+        .concat()
+        .replace("{team}", team)
+        .replace("{alias}", alias)
+}
+
+pub(crate) const BUS_MANUAL: &str = include_str!("../docs/bus.md");
+
+pub(crate) fn error(id: Value, code: i64, message: impl Into<String>) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.into()}})
+}
+
+// one stdin line in, at most one response out. a bad line gets a JSON-RPC error
+// instead of silence, and a panic in the handler becomes -32603 while the server
+// keeps reading: one bad tool call must not take the session's bus down
+pub(crate) fn respond<F>(line: &str, handler: F) -> Option<Value>
+where
+    F: FnOnce(&Value) -> Option<Value>,
+{
+    let req: Value = match serde_json::from_str(line) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[agent-bus] parse error: {}", e);
+            return Some(error(Value::Null, -32700, format!("parse error: {}", e)));
+        }
+    };
+    let id = req.get("id").cloned();
+    let obj = match req.as_object() {
+        Some(o) => o,
+        None => return Some(error(Value::Null, -32600, "invalid request: expected a JSON object")),
+    };
+    // a response to a server request; we never send any, so there is nothing to do
+    if !obj.contains_key("method") && (obj.contains_key("result") || obj.contains_key("error")) {
+        return None;
+    }
+    let id_ok = matches!(id, None | Some(Value::String(_)) | Some(Value::Number(_)));
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || !obj.get("method").map(Value::is_string).unwrap_or(false)
+        || !id_ok
+    {
+        let rid = if id_ok { id.unwrap_or(Value::Null) } else { Value::Null };
+        return Some(error(rid, -32600, "invalid request: needs jsonrpc \"2.0\", a string method and a string or number id"));
+    }
+    let method = obj["method"].as_str().unwrap_or("").to_string();
+    match catch_unwind(AssertUnwindSafe(|| handler(&req))) {
+        Ok(resp) => resp,
+        Err(p) => {
+            let what = p
+                .downcast_ref::<&str>()
+                .map(|s| s.to_string())
+                .or_else(|| p.downcast_ref::<String>().cloned())
+                .unwrap_or_else(|| "unknown panic".into());
+            eprintln!("[agent-bus] panic in {}: {} (server keeps running)", method, what);
+            id.map(|id| error(id, -32603, format!("internal error in {}: {}", method, what)))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn instructions_fit_the_budget() {
+        let s = instructions("astrub", "client");
+        let words = s.split_whitespace().count();
+        assert!(words <= 150, "instructions are {} words", words);
+        assert!(s.contains("astrub/client"));
+        assert!(s.contains("--team astrub --as client"));
+        assert!(!s.contains("{team}") && !s.contains("{alias}"));
+        for must in ["register", "pool_join", "poll", "BUS:", "POOL:", "pool_role", "body"] {
+            assert!(s.contains(must), "missing {}", must);
+        }
+    }
+
+    #[test]
+    fn negotiate_echoes_supported_and_falls_back_to_latest() {
+        assert_eq!(negotiate(Some("2025-06-18")), "2025-06-18");
+        assert_eq!(negotiate(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate(Some("1999-01-01")), SUPPORTED_PROTOCOLS[0]);
+        assert_eq!(negotiate(None), SUPPORTED_PROTOCOLS[0]);
+    }
+
+    #[test]
+    fn parse_error_is_32700_with_null_id() {
+        let r = respond("{not json", |_| panic!("handler must not run")).unwrap();
+        assert_eq!(r["error"]["code"], -32700);
+        assert!(r["id"].is_null());
+    }
+
+    #[test]
+    fn invalid_requests_are_32600() {
+        for line in [
+            "[1,2]",
+            "42",
+            r#"{"jsonrpc":"2.0","id":3}"#,
+            r#"{"jsonrpc":"1.0","id":3,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{"x":1},"method":"ping"}"#,
+        ] {
+            let r = respond(line, |_| panic!("handler must not run")).unwrap();
+            assert_eq!(r["error"]["code"], -32600, "{}", line);
+        }
+        let r = respond(r#"{"jsonrpc":"2.0","id":3}"#, |_| None).unwrap();
+        assert_eq!(r["id"], 3);
+    }
+
+    #[test]
+    fn client_responses_are_ignored() {
+        assert!(respond(r#"{"jsonrpc":"2.0","id":1,"result":{}}"#, |_| panic!("no")).is_none());
+    }
+
+    #[test]
+    fn panic_becomes_32603_and_notifications_stay_silent() {
+        let r = respond(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call"}"#, |_| panic!("boom")).unwrap();
+        assert_eq!(r["error"]["code"], -32603);
+        assert_eq!(r["id"], 7);
+        assert!(r["error"]["message"].as_str().unwrap().contains("boom"));
+        assert!(respond(r#"{"jsonrpc":"2.0","method":"notifications/x"}"#, |_| panic!("boom")).is_none());
+        // the next line is served normally
+        let ok = respond(r#"{"jsonrpc":"2.0","id":8,"method":"ping"}"#, |_| Some(json!({"ok":1}))).unwrap();
+        assert_eq!(ok["ok"], 1);
+    }
+
+    fn serve_line(line: &str) -> Option<Value> {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        crate::init_schema(&c).unwrap();
+        let (mut team, mut alias) = ("astrub".to_string(), "client".to_string());
+        respond(line, |req| crate::handle(&c, &mut team, &mut alias, req))
+    }
+
+    #[test]
+    fn initialize_negotiates_and_carries_instructions() {
+        let r = serve_line(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#).unwrap();
+        assert_eq!(r["result"]["protocolVersion"], "2025-03-26");
+        let text = r["result"]["instructions"].as_str().unwrap();
+        assert!(text.contains("astrub/client"));
+        assert!(text.split_whitespace().count() <= 150);
+        let r = serve_line(r#"{"jsonrpc":"2.0","id":2,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#).unwrap();
+        assert_eq!(r["result"]["protocolVersion"], SUPPORTED_PROTOCOLS[0]);
+    }
+
+    #[test]
+    fn handler_path_answers_bad_lines() {
+        assert_eq!(serve_line("garbage").unwrap()["error"]["code"], -32700);
+        assert_eq!(serve_line(r#"{"id":1,"method":"ping"}"#).unwrap()["error"]["code"], -32600);
+        assert_eq!(serve_line(r#"{"jsonrpc":"2.0","id":1,"method":"nope"}"#).unwrap()["error"]["code"], -32601);
+        assert!(serve_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    }
+
+    // lives here rather than in main.rs tests: the pointer replaced the long block
+    #[test]
+    fn old_long_bootstrap_is_drift_and_repair_keeps_notes_and_identity() {
+        let dir = std::env::temp_dir().join(format!("ab-ptr-{}", crate::short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("CLAUDE.local.md");
+        let old = include_str!("../tests/fixtures/bootstrap-0.2.21.md");
+        std::fs::write(&path, format!("# notes above\nkeep me\n\n{}\n## notes below\nidentity `wrong/one` in a note\n", old.trim_end())).unwrap();
+
+        assert_eq!(crate::discover_identity(&dir), Some(("astrub".into(), "client".into())));
+        assert!(!crate::bootstrap_is_canonical(&dir, "astrub", "client"));
+        assert!(crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());
+        assert!(crate::bootstrap_is_canonical(&dir, "astrub", "client"));
+
+        let now = std::fs::read_to_string(&path).unwrap();
+        assert!(now.starts_with("# notes above\nkeep me\n"));
+        assert!(now.ends_with("## notes below\nidentity `wrong/one` in a note\n"));
+        assert!(!now.contains("Monitor("));
+        assert_eq!(now.matches(crate::BLOCK_START).count(), 1);
+        assert!(now.contains("run /mcp"));
+        assert_eq!(crate::discover_identity(&dir), Some(("astrub".into(), "client".into())));
+        let block = crate::bootstrap_block("astrub", "client");
+        assert!(block.split_whitespace().count() < 50, "pointer is {} words", block.split_whitespace().count());
+        assert!(!crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn help_serves_the_bus_topic() {
+        let v = crate::pool::tool_help(&json!({"topic": "bus"}));
+        assert_eq!(v["topic"], "bus");
+        assert!(v["text"].as_str().unwrap().contains("## session start"));
+    }
+}

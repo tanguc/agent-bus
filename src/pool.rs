@@ -1236,10 +1236,11 @@ pub(crate) fn tool_help(args: &Value) -> Value {
     let topic = args["topic"].as_str().unwrap_or("pools");
     match topic.split('#').next().unwrap_or("") {
         "pools" | "pool" | "" => json!({"ok": true, "topic": "pools", "text": MANUAL}),
+        "bus" => json!({"ok": true, "topic": "bus", "text": crate::mcp::BUS_MANUAL}),
         other => fail(
             "unknown_topic",
             format!("no help topic '{}'", other),
-            vec!["help(topic: \"pools\")".into()],
+            vec!["help(topic: \"bus\")".into(), "help(topic: \"pools\")".into()],
             "",
         ),
     }

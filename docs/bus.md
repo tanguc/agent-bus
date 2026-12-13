@@ -1,0 +1,65 @@
+# agent-bus: session protocol reference
+
+The agent-bus MCP server sends a short version of this protocol as its MCP `instructions`, which Claude Code puts in the system prompt of every session. This page has the details. Read it with `help(topic: "bus")` or `agent-bus help bus`; pools have their own page, `help(topic: "pools")`.
+
+## identity
+
+Each repo has one bus identity, `team/alias`, set in its `.mcp.json` (`AGENT_BUS_TEAM`, `AGENT_BUS_ALIAS`). `CLAUDE.local.md` keeps a short pointer with the same identity so `agent-bus doctor` can recover it if `.mcp.json` goes missing. Every Claude session in the repo, worktrees included, starts with that identity and shares it through a pool.
+
+## session start
+
+1. `register` with a short capability card.
+2. `pool_join`. It returns your name in the pool, your role and the exact doorbell commands to arm:
+   - master: you handle the repo's external mail. Two doorbells, external and pool.
+   - worker: another session is master. You only see the pool. One doorbell.
+   - unassigned: no master is set and the repo works as before pools. Arm the pool doorbell, and the external one unless another session here already runs it.
+3. `poll` to drain the backlog that arrived while no session was running.
+4. Arm each doorbell command `pool_join` returned, one Monitor each:
+
+   ```
+   Monitor(persistent:true, timeout_ms:1800000, command: <doorbell command from pool_join>)
+   ```
+
+   If `pool_join` fails with `no_session`, arm the external doorbell instead: `agent-bus doorbell --team <team> --as <alias>`.
+
+## doorbells
+
+A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm the same Monitor again. Never use CronCreate or ScheduleWakeup for this: cron start times drift by a few minutes on purpose, so do not delete and recreate jobs.
+
+The SessionStart hook runs `doctor` and `doorbell --once`. It reports pending mail but never polls, so it does not mark mail read and does not replace the persistent watcher.
+
+## receiving
+
+On a `BUS:` or `POOL:` ping, call `poll` and act on the messages. Each message has a channel: external (repo mail), pool (another session here) or ticket (the one reply to a question you sent as a worker).
+
+If `poll` returns `role_changed`, your role just changed: follow its `next` list. Every refusal carries `why`, `next` and `read`: do what `next` says, or read the section `read` names.
+
+Never call `pool_role` unless the user explicitly asks for it in this session ("become master", "give master to api"). Never pick a master yourself.
+
+After the user renames the session, call `pool_join` again so the pool sees the new name.
+
+## sending
+
+`send` takes `to` and `body`. There is no `message` parameter.
+
+| to | reaches |
+|---|---|
+| `alias` | that alias in your team |
+| `team/alias` | an agent in another team |
+| `team:NAME` | every agent in team NAME |
+| `all` | your whole team |
+| `pool:<name>`, `pool:*` | one or all other sessions of this repo |
+
+A message that ends with a reply line gives a ticket address (`team/alias~t-<id>`): answer there, once. As a worker, your external sends get such a line and the reply comes back to you.
+
+`type: "task"` tracks a work request with a lifecycle (`submitted`, `working`, `completed`, `failed`); reuse its `task_id` to update it.
+
+## peers
+
+Agents join at any time, so a roster you read earlier is stale. Before concluding a peer does not exist, call `peers(team: "*")` again. If the user names a peer you have not seen, re-check, then send anyway: mail to a not-yet-registered identity is delivered once an agent registers under it. A `send` reply with `recipient_registered: false` means the alias may be a typo: compare it with `known_peers` in the same reply before retrying.
+
+`pool` lists the sessions of this repo and their roles, `peek` shows history without moving your cursor, `tasks` rolls up open tasks.
+
+## when the tools are missing
+
+If no `mcp__agent-bus__*` tools are listed, the MCP server did not start: run `/mcp` in Claude Code to reconnect it, and `agent-bus doctor` in the repo to check its config.
