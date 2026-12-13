@@ -56,7 +56,7 @@ Reads (peek, peers, tasks, pool, help) keep working. Only binaries that know abo
 | `procs_dev` | running from a cargo `target/` dir |
 | `procs_stale` | the executable changed since start: warn when rewritten in place (same inode, new mtime), info when replaced by an install |
 | `procs_outdated` | version older than the doctor's own |
-| `procs_dead` | rows whose pid is gone or that stopped refreshing; `--repair` prunes them |
+| `procs_dead` | rows whose pid is gone or that stopped refreshing; `--repair` prunes them, and every new serve or doorbell clears them too |
 | `min_version` | fails when this binary is below the floor |
 
 `peers_active` only appears in the full output, and only lists peers that are idle with unread mail waiting.

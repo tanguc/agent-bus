@@ -131,10 +131,18 @@ pub(crate) struct Stamp {
     pub mtime_ms: i64,
 }
 
+#[cfg(unix)]
 pub(crate) fn stamp(p: &Path) -> Option<Stamp> {
     use std::os::unix::fs::MetadataExt;
     let m = fs::metadata(p).ok()?;
     Some(Stamp { ino: m.ino(), mtime_ms: m.mtime() * 1000 + m.mtime_nsec() / 1_000_000 })
+}
+
+#[cfg(not(unix))]
+pub(crate) fn stamp(p: &Path) -> Option<Stamp> {
+    let m = fs::metadata(p).ok()?;
+    let t = m.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+    Some(Stamp { ino: 0, mtime_ms: t.as_millis() as i64 })
 }
 
 #[derive(Debug, PartialEq)]
@@ -209,11 +217,16 @@ pub(crate) fn remove_proc(conn: &Connection, pid: i64) {
     let _ = conn.execute("DELETE FROM procs WHERE pid=?1", params![pid]);
 }
 
+#[cfg(unix)]
 pub(crate) fn pid_alive(pid: i64) -> bool {
     if pid <= 0 || pid > i32::MAX as i64 { return false; }
     let r = unsafe { libc::kill(pid as i32, 0) };
     r == 0 || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
+
+// no cheap probe here; rows then age out through ROW_TTL_MS
+#[cfg(not(unix))]
+pub(crate) fn pid_alive(_pid: i64) -> bool { true }
 
 // rows to drop: the pid is gone, or the process stopped beating (pid reused, or hung)
 pub(crate) fn dead_procs<F: Fn(i64) -> bool>(conn: &Connection, alive: F, now: i64) -> Vec<i64> {
@@ -237,11 +250,15 @@ pub(crate) fn prune_procs(conn: &Connection, pids: &[i64]) -> usize {
         .sum()
 }
 
-// best-effort db handle for a watcher: a heartbeat must never stop a doorbell
+// best-effort db handle for a watcher: a heartbeat must never stop a doorbell.
+// Monitor kills doorbells every 30 minutes without a clean exit, so each new
+// process also clears rows left by dead ones
 fn try_open() -> Option<Connection> {
     let conn = Connection::open(db_path()).ok()?;
     conn.execute_batch("PRAGMA busy_timeout=2000;").ok()?;
     conn.execute_batch(RELEASE_SCHEMA).ok()?;
+    let dead = dead_procs(&conn, pid_alive, now_ms());
+    prune_procs(&conn, &dead);
     Some(conn)
 }
 
