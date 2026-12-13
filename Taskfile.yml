@@ -16,22 +16,21 @@ tasks:
       - echo "built -> {{.TASKFILE_DIR}}/target/release/agent-bus"
 
   test:
-    desc: Run the test suite
+    desc: Run the test suite (in a throwaway bus home, never the live bus)
     cmds:
-      - cargo test
+      - AGENT_BUS_HOME="$(mktemp -d)" cargo test
 
   install:
-    desc: Build in prod mode and install globally to ~/.cargo/bin/agent-bus (must be on PATH)
+    desc: 'Build in prod mode and install to ~/.cargo/bin/agent-bus by copy, re-sign, rename (task install -- <dest> to test elsewhere)'
     deps: [test]
     cmds:
-      - cargo install --path . --force
-      - 'echo "installed -> $(command -v agent-bus || echo ~/.cargo/bin/agent-bus)"'
+      - scripts/install.sh {{.CLI_ARGS}}
       - 'echo "next: run \"agent-bus\" in a repo for the setup wizard"'
 
   uninstall:
     desc: Remove the global binary
     cmds:
-      - cargo uninstall agent-bus || true
+      - cargo uninstall agent-bus || rm -f "${CARGO_HOME:-$HOME/.cargo}/bin/agent-bus"
 
   setup:
     desc: Run the interactive setup wizard (uses the global binary if installed, else the release build)

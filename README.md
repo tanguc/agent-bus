@@ -7,8 +7,7 @@ Messages carry a `task_id` and a lifecycle `state` (submitted, working, complete
 ## Install
 
 ```sh
-cargo build --release          # target/release/agent-bus
-cargo install --path . --force # or: task install
+task install    # tests, builds, installs to ~/.cargo/bin/agent-bus by copy, re-sign, rename
 ```
 
 Put the binary on your `PATH` (`~/.cargo/bin` by default). When you replace a binary that sessions are already running, follow [docs/operations.md](docs/operations.md#install-the-binary).
