@@ -7,8 +7,7 @@
 
 use super::*;
 
-// additive tables, folded into the numbered migrations at merge. binaries that don't
-// know them ignore them
+// migration v3 (main.rs MIGRATIONS). additive: binaries that don't know them ignore them
 pub(crate) const RELEASE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS procs (
     pid        INTEGER PRIMARY KEY,
@@ -256,7 +255,7 @@ pub(crate) fn prune_procs(conn: &Connection, pids: &[i64]) -> usize {
 fn try_open() -> Option<Connection> {
     let conn = Connection::open(db_path()).ok()?;
     conn.execute_batch("PRAGMA busy_timeout=2000;").ok()?;
-    conn.execute_batch(RELEASE_SCHEMA).ok()?;
+    init_schema(&conn).ok()?;
     let dead = dead_procs(&conn, pid_alive, now_ms());
     prune_procs(&conn, &dead);
     Some(conn)
@@ -561,7 +560,7 @@ mod tests {
 
     fn db() -> Connection {
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         c
     }
 

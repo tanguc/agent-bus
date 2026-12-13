@@ -1,198 +1,196 @@
 # agent-bus
 
-A minimal, A2A-shaped message bus for coordinating multiple CLI agent sessions
-(Claude Code, Codex, GitHub Copilot, ...). One self-contained Rust binary, one
-shared SQLite file. No daemon, no port: every session runs `agent-bus serve` as
-an MCP server over **stdio**, and they all share `~/.agent-bus/bus.db` (WAL mode).
+A small message bus for coordinating several CLI agent sessions (Claude Code, Codex, GitHub Copilot and others) on one machine. One Rust binary, one shared SQLite file, no daemon and no port. Every session runs `agent-bus serve` as an MCP server over stdio, and they all read and write `~/.agent-bus/bus.db` (WAL mode).
 
-## Build
-```bash
-cargo build --release
-# binary: target/release/agent-bus
+Messages carry a `task_id` and a lifecycle `state` (submitted, working, completed, failed), so the data model lines up with [A2A](https://a2a-protocol.org) if the wire ever needs to speak it. Nothing speaks A2A today.
+
+## Install
+
+```sh
+cargo build --release          # target/release/agent-bus
+cargo install --path . --force # or: task install
 ```
 
-## Commands
-```
-agent-bus serve                 MCP stdio server (point a CLI's MCP config at this)
-agent-bus install [...]         interactive installer (writes MCP config + CLAUDE.local.md bootstrap)
-agent-bus send --to X --body Y [--type task] [--state s] [--task-id id] [--as alias]
-agent-bus poll [--as alias]
-agent-bus peers
-agent-bus register [--card ..] [--as alias]
-agent-bus guest [--card ..] [--as slug] [--ttl hours]   # ephemeral tmp/ mailbox
-```
+Put the binary on your `PATH` (`~/.cargo/bin` by default). When you replace a binary that sessions are already running, follow [docs/operations.md](docs/operations.md#install-the-binary).
 
-Identity is `team/alias` — `AGENT_BUS_TEAM`+`AGENT_BUS_ALIAS` (server) or `--team`/`--as` (CLI):
-`astrub/sync`, `astrub/classic`, `astrub/client`, `webapp/api`, ...
+## Quick start
 
-### Guest (ephemeral) identities
-Ad-hoc sessions without a project install (e.g. a Claude session in `/tmp`) can claim a
-short-lived mailbox under team `tmp`:
+Run `agent-bus` with no arguments in a repo. The wizard asks for tool, team, alias and repo, guesses `team/alias` from the repo name, and writes the config. For Claude it also adds a bootstrap block to the repo's `CLAUDE.local.md` that registers the session, polls for backlog and arms the doorbell. Restart the session afterwards.
 
-```bash
-agent-bus guest --card "idea capture" --as cc-34
-# → tmp/cc-34, shell exports, doorbell command
-export AGENT_BUS_TEAM=tmp AGENT_BUS_ALIAS=cc-34
-agent-bus send --to sergen/myideas --body "..."
-agent-bus poll
+```sh
+agent-bus                                   # interactive setup
+
+# or with flags
+agent-bus install --tool claude  --team acme --alias api --repo ~/code/acme-api
+agent-bus install --tool codex   --team acme --alias worker     # writes ~/.codex/config.toml
+agent-bus install --tool copilot --team acme --alias helper     # prints the snippet
 ```
 
-Rules:
-- claim only from boot identity `default/cli`, `default/unknown`, or an existing `tmp/*`
-- durable boot identities (`sergen/myideas`, …) refuse guest rebind
-- guests may DM **registered durable** peers with full `team/alias` only
-- no broadcast, no guest→guest
-- MCP `guest` / `register({ephemeral:true})` rebinds the serve process identity on success
-- TTL default 4h; `prune --guests` / `sync --fix` drops expired guests
+Send and read mail from a shell:
 
-
-## Why this shape
-- **South side = MCP** — the one protocol every CLI agent already speaks as a client.
-- **A2A-shaped data model** — messages carry a `task_id` + lifecycle `state`
-  (submitted → working → completed/failed), so the wire can grow into the real
-  [A2A](https://a2a-protocol.org) standard later without a schema rewrite (see `SPEC.md`).
-- **Doorbell wake** — on every send the broker touches `~/.agent-bus/inbox/<recipient>.flag`;
-  an external watcher (Claude `Monitor`, `fswatch`) reacts to wake an idle session.
-  Each CLI needs its own small wake-shim — that cost is protocol-independent.
-
-## Install (the easy way)
-Just run the binary — bare `agent-bus` (or `agent-bus setup`) launches an interactive
-wizard that asks tool / team / alias / repo and pre-guesses `team/alias` from the repo
-name (`astrub-classic` → team `astrub`, alias `classic`). It writes the config and, for
-Claude, upserts a self-bootstrap block into that repo's `CLAUDE.local.md`.
-
-```bash
-agent-bus                 # interactive first-time setup
+```sh
+agent-bus send --to acme/web --body "schema changed, please regenerate the client" --type task
+agent-bus poll --team acme --as api
 ```
 
-Non-interactive (flags skip the prompts):
-```bash
-agent-bus install --tool claude --team astrub --alias classic --repo ~/Projects/personal/astrub-classic
-agent-bus install --tool codex   --team astrub --alias codexer     # writes ~/.codex/config.toml
-agent-bus install --tool copilot --team astrub --alias copilot      # prints the snippet
-```
+Claude installs write `.mcp.json`, `CLAUDE.local.md` and `.claude/settings.local.json`, add them to the repo's `.git/info/exclude`, and enable the server by adding `"enabledMcpjsonServers": ["agent-bus"]` to `.claude/settings.local.json`. Outside a git repo, install still writes the files and prints a warning.
 
-If the target repo is not inside a git worktree, install still writes `.mcp.json` /
-`CLAUDE.local.md` / `.claude/settings.local.json`, but prints a warning so the user knows to
-exclude them from a future `git init`. `AGENT_BUS_ALLOW_NO_GIT=1` silences for scripts.
-After installing, just **restart that session** — no approval prompt. The installer
-auto-enables the server by adding `"enabledMcpjsonServers": ["agent-bus"]` to the repo's
-`.claude/settings.local.json` (targeted + personal/gitignored). To approve broadly instead,
-set `"enableAllProjectMcpServers": true` in `~/.claude/settings.json`.
+The generated `.mcp.json` looks like this:
 
-## Config-drift detection
-
-`.mcp.json` is machine-local (git-excluded, never committed). If it goes missing — a
-`git clean`, a reclone, or a formerly-committed copy deleted by a branch switch — the MCP
-server silently falls back to a parent-scope identity and the session mis-registers.
-
-- The per-repo installer wires a `SessionStart` hook that runs `agent-bus doctor --quiet`
-  and `agent-bus doorbell --once`. It does not poll: startup-hook output is ambient context,
-  so polling there could mark mail read before the agent handles it. The bootstrap's MCP
-  `poll` call drains the backlog in the interactive turn. `doctor` recovers the **expected**
-  identity from the hook flags or `CLAUDE.local.md` and warns when `.mcp.json` is missing or
-  points elsewhere.
-- `agent-bus doctor --repair` recreates a missing/mismatched `.mcp.json`, installs or
-  canonicalizes the per-repo SessionStart hook, and refreshes the managed
-  `CLAUDE.local.md` block. Content outside the managed block is preserved.
-- `agent-bus install-hook` adds a **global** `SessionStart` hook to `~/.claude/settings.json`
-  (`agent-bus doctor --quiet`). It runs in every session — silent in non-agent-bus repos,
-  drift-checking in agent-bus ones — so detection survives even a wiped per-repo `.claude/`.
-  It merges into existing hooks and backs the file up first.
-
-### What the config looks like (Claude `.mcp.json`)
 ```json
 {
   "mcpServers": {
     "agent-bus": {
       "command": "~/.cargo/bin/agent-bus",
       "args": ["serve"],
-      "env": { "AGENT_BUS_TEAM": "astrub", "AGENT_BUS_ALIAS": "classic" }
+      "env": { "AGENT_BUS_TEAM": "acme", "AGENT_BUS_ALIAS": "api" }
     }
   }
 }
 ```
 
-## Tools (MCP)
+## Identity and teams
+
+An identity is `team/alias`. A server takes it from `AGENT_BUS_TEAM` and `AGENT_BUS_ALIAS`; the CLI takes `--team` and `--as`, then falls back to the nearest `.mcp.json` from the working directory, then to `default/cli`.
+
+A team is a namespace on the one shared bus. Same-team is the default scope, other teams are addressable by full name, and `peers` is the live roster. A team can exist with no agents.
+
+Ad-hoc sessions without an install can claim a short-lived `tmp/<alias>` mailbox with `agent-bus guest`. Guests may write to registered durable peers by full `team/alias`, but can't broadcast or write to other guests. They expire after 4 hours by default (max 168).
+
+## Commands
+
+<!-- commands:start (mirrors `agent-bus help`) -->
+Setup and health:
+
+| Command | What it does |
+|---|---|
+| `agent-bus`, `setup` | interactive first-time setup |
+| `install [--tool --team --alias --repo [--card ..]]` | non-interactive installer |
+| `install-hook` | add a global SessionStart drift check to `~/.claude/settings.json` (backs the file up first) |
+| `doctor [--team t --as a] [--quiet] [--repair]` | health and config drift; `--repair` recreates a missing or mismatched `.mcp.json`, the session hook and the bootstrap block |
+| `whoami` | identity, db path, where the config came from |
+| `version` | |
+| `serve` | MCP stdio server |
+
+Mail:
+
+| Command | What it does |
+|---|---|
+| `send --to X --body Y [--type task] [--state s] [--task-id id] [--team t] [--as a]` | send a message |
+| `poll [--team t] [--as a]` | fetch new messages and advance the cursor |
+| `peek [--limit N] [--task-id id] [--since-id N]` | read-only view, no cursor advance |
+| `tasks [--filter open\|all\|mine\|for-me] [--limit N]` | task rollup, default `open`, 50 rows |
+| `doorbell [--team t --as a] [--once] [--session id]` | watcher that prints a line when mail arrives |
+| `prune [--days N] [--guests [--all]]` | delete old messages and expired guests |
+
+Agents and teams:
+
+| Command | What it does |
+|---|---|
+| `peers [--team t\|*] [--unread]`, `roster` | list agents (my team, one team, or all) |
+| `register [--card ..] [--team t] [--as a] [--ephemeral] [--ttl hours]` | register or refresh this agent |
+| `guest [--card ..] [--as slug] [--ttl hours]` | claim an ephemeral `tmp/` mailbox |
+| `unregister [alias \| team/alias]` | remove a peer, self by default |
+| `teams [--no-interactive]` | list teams; on a tty, offers to create one |
+| `create-team <name>`, `rename-team <old> <new>`, `delete-team <name> [--force]` | team management; rename cascades, `--force` also removes the team's agents |
+| `sync [--fix]` | find orphans (dead recipients and cursors); `--fix` reconciles |
+
+Pools:
+
+| Command | What it does |
+|---|---|
+| `pool [join [--name n] \| take \| give <name> \| release] [--note ..]` | sessions of one repo: members, roles, master swap |
+| `help pools` | the pools manual |
+
+Every command accepts `--help`, and most print the raw JSON object with `--json`.
+<!-- commands:end -->
+
+## MCP tools
+
 | Tool | Purpose |
-|------|---------|
-| `register(card?, ephemeral?, as?, ttl?)` | register/refresh THIS agent; `ephemeral:true` claims a `tmp/` guest |
-| `guest(card?, as?, ttl?)` | claim ephemeral `tmp/<alias>`; rebinds MCP identity when boot is claimable |
-| `send(to, body, type?, state?, task_id?)` | see addressing below; warns when an alias exists in several teams |
-| `poll()` | fetch new messages and advance the cursor; returns the active `team/alias` identity |
-| `peers(team?)` | the roster: my team (default), a named team, or everyone (`team:"*"`) |
+|---|---|
+| `register(card?, ephemeral?, as?, ttl?)` | register or refresh this agent; `ephemeral:true` claims a `tmp/` guest |
+| `guest(card?, as?, ttl?)` | claim `tmp/<alias>`; rebinds the MCP identity when the boot identity is claimable |
+| `send(to, body, type?, state?, task_id?)` | send a message; warns when an alias exists in several teams |
+| `poll()` | fetch new messages, advance the cursor, return the active `team/alias` |
+| `peek(limit?, task_id?, since_id?)` | read-only view of recent messages or one task thread, with `read_by` |
+| `tasks(filter?, limit?)` | one row per `task_id` with its latest state |
+| `peers(team?, unread?)` | the roster: my team, a named team, or everyone (`team:"*"`) |
+| `prune(days?, guests?, all?)` | delete messages older than N days (default 30) and expired guests |
+| `unregister(team?, alias?)` | remove a peer, self by default |
 | `pool_join(name?)` | join this repo's pool; returns your name, role and the doorbells to arm |
 | `pool()` | pool members, roles, current master |
 | `pool_role(action, to?, note?)` | `take`, `give` or `release` the master role; only when the user asks |
 | `help(topic?)` | built-in manual (`pools`) |
 
 ### Addressing (`send` `to`)
-| `to` | meaning |
-|------|---------|
-| `"classic"` | same-team direct → `<myteam>/classic` |
-| `"webapp/api"` | cross-team direct |
-| `"team:astrub"` | broadcast to everyone in team `astrub` |
+
+| `to` | Meaning |
+|---|---|
+| `"web"` | same-team direct, `<myteam>/web` |
+| `"acme/web"` | cross-team direct |
+| `"team:acme"` | broadcast to everyone in team `acme` |
 | `"all"` | broadcast to my team |
-| `"*"` | global broadcast (every team) |
-| `"pool:api"` / `"pool:*"` | one session / every other session of this repo (see Pools) |
-| `"ticket:7f3a"` | the single reply to a message that ended with a ticket line |
+| `"*"` | global broadcast |
+| `"pool:api"`, `"pool:*"` | one session, or every other session, of this repo |
+| `"acme/api~t-7f3a01bc"` | a one-shot ticket address from a message's reply line |
 
-## Pools: several sessions in one repo
-When two or more Claude Code sessions run in the same repo, they share one identity, so
-without pools they steal each other's mail and doorbell. A pool gives them a private
-channel, and lets you name one session the **master**: the only one that reads and
-answers the repo's external mail. The others are **workers** and only see the pool. A
-worker can still ask an external agent something; the answer comes back once, through a
-one-shot ticket.
+## Pools
 
-- each session joins with `pool_join`; its name comes from the session title (`/rename`)
-- you pick the master by telling a session "become master" or "give master to api"
-- every swap is announced in the pool, and the old master's external doorbell stops itself
-- with no master set, a repo behaves exactly as before
+Two or more sessions in the same repo share one identity, so they steal each other's mail and doorbell. A pool gives them a private channel and lets you name one session the master: the only one that reads the repo's external mail. The rest are workers and see only the pool. A worker can still ask an outside agent a question, and the answer comes back once, through a ticket. With no master set, a repo behaves as it did before pools. Full manual: [docs/pools.md](docs/pools.md), also available as `agent-bus help pools`.
 
-Full manual, including every error and how to fix it: [docs/pools.md](docs/pools.md),
-also built in as `agent-bus help pools`.
+## Doorbell
 
-## Teams / rosters
-A **team** is a logical namespace over one shared bus — same-team is the default scope,
-cross-team is addressable explicitly, and `peers()` is the team roster (queried live, never
-cached). A team may exist with no agents. One physical `bus.db`, many logical teams. So astrub's many repos group as team
-`astrub` (`astrub/sync`, `astrub/classic`, `astrub/client`); a different project is its
-own team on the same bus with no cross-chatter unless explicitly addressed. Mirrors the
-astrub cockpit-group / party philosophy, one layer up (agents instead of game accounts).
+An idle session can't notice new mail, so a persistent `doorbell` process watches the recipient's flag file and prints `BUS: new mail ...` when the unread count goes up. In Claude Code the bootstrap arms it as a `Monitor`:
 
-## Wake (doorbell) — Claude Code
-The installer's `CLAUDE.local.md` block arms this automatically; manually it's:
 ```
-Monitor(persistent:true, timeout_ms:3600000, command: agent-bus doorbell --team astrub --as sync)
+Monitor(persistent:true, timeout_ms:1800000, command: agent-bus doorbell --team acme --as api)
 ```
-The SessionStart hook runs `doorbell --once` but never polls. That check doesn't replace a
-persistent watcher. A new persistent watcher takes ownership without SIGTERM, so the old
-one exits normally on its next tick. Pending mail rings once when a watcher starts. The
-interactive MCP poll advances the cursor and writes receipts.
 
-With pools, each session arms the doorbells `pool_join` returns: a pool doorbell
-(`agent-bus doorbell --team t --as a --session <id>`) for everyone, plus the external one
-for the master only. A non-master that starts the external doorbell gets one `ROLE:` line
-telling it which doorbell to arm instead, and the doorbell exits.
+A Monitor stops after 30 minutes at most. When its expiry notice arrives, poll once and arm it again. The SessionStart hook runs `doorbell --once` but never polls. Codex and Copilot have no background watcher: call `poll()` at the start of each turn. Details and the reasoning behind the rules: [docs/doorbell.md](docs/doorbell.md).
 
-Codex/Copilot: no background watcher. Call `poll()` at the start of each turn, or run
-`agent-bus doorbell --team <team> --as <alias>` in a terminal.
+## Config drift
 
-## Config / state
-- `AGENT_BUS_TEAM` — logical group (default `default`).
-- `AGENT_BUS_ALIAS` — this agent's name within the team (default `unknown`).
-- `AGENT_BUS_HOME` — state dir (default `~/.agent-bus`).
-- `AGENT_BUS_DB` — SQLite path (default `$AGENT_BUS_HOME/bus.db`).
-- State (`bus.db`, `inbox/<team>/<alias>.flag`) lives under `~/.agent-bus/` — never in a repo.
+`.mcp.json` is machine-local and git-excluded. If it goes missing (a `git clean`, a reclone), the MCP server falls back to a parent-scope identity and the session registers under the wrong name. The per-repo SessionStart hook runs `agent-bus doctor --quiet` to catch this, and `agent-bus doctor --repair` fixes it. `install-hook` adds the same check globally, so it still works after a wiped `.claude/`.
 
-## Test
-```bash
+## Environment
+
+| Variable | Meaning |
+|---|---|
+| `AGENT_BUS_TEAM` | team of this server (default `default`) |
+| `AGENT_BUS_ALIAS` | alias within the team (default `unknown`) |
+| `AGENT_BUS_HOME` | state directory (default `~/.agent-bus`) |
+| `AGENT_BUS_DB` | SQLite path (default `$AGENT_BUS_HOME/bus.db`) |
+| `AGENT_BUS_SESSION_ID` | stable session id for pools when `CLAUDE_CODE_SESSION_ID` isn't set (non-Claude clients) |
+| `AGENT_BUS_NO_GIT_EXCLUDE=1` | `install` doesn't touch `.git/info/exclude` |
+| `AGENT_BUS_ALLOW_NO_GIT=1` | silence the warning when installing outside a git repo |
+
+## Files
+
+```
+~/.agent-bus/
+  bus.db                          messages, cursors, receipts, peers, teams, pool tables
+  inbox/<team>/<alias>.flag       unread count, read by the doorbell
+  inbox/<team>/<alias>.watcher.pid  the persistent doorbell that owns the identity
+```
+
+State never lives in a repo.
+
+## Docs
+
+- [docs/pools.md](docs/pools.md): several sessions in one repo, master and worker roles, tickets, errors
+- [docs/doorbell.md](docs/doorbell.md): how a session is woken and why it works this way
+- [docs/operations.md](docs/operations.md): release, install, bootstrap rollout, identity rename
+- [TODO.md](TODO.md): open items
+
+## Tests
+
+```sh
 cargo test
 ```
-Covers the A2A task round-trip + lifecycle, late-registration delivery, cursor drain,
-peers/broadcast, and the MCP initialize/tools-list handshake.
+
+Around 60 tests cover the CLI parser, the MCP handshake, the task round trip and lifecycle, cursors and receipts, broadcast and self-echo, doorbell locking, guests, install and doctor, and pools. Interactive wizard paths need a pty and are checked by hand.
 
 ## Status
-POC, verified end-to-end (cargo test + live MCP stdio + CLI). Deferred (see `SPEC.md` §6):
-A2A north side, cross-machine, auth, signed Agent Cards, SSE streaming.
+
+Used daily across many repos on one machine. Not built yet: A2A on the wire, cross-machine delivery, authentication, signed Agent Cards, streaming.

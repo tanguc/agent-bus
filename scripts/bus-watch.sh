@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bus-watch.sh — file-watcher doorbell for Codex/Copilot (no persistent Monitor)
+# bus-watch.sh: file-watcher doorbell for Codex/Copilot (no persistent Monitor)
 #
 # Usage:
 #   bus-watch.sh <team> <alias>
@@ -29,7 +29,7 @@ touch "$FLAG"
 
 poll() {
     echo ""
-    echo "[bus-watch] BUS: new mail for $TEAM/$ALIAS — polling"
+    echo "[bus-watch] BUS: new mail for $TEAM/$ALIAS: polling"
     agent-bus poll --team "$TEAM" --as "$ALIAS"
 }
 
@@ -40,7 +40,7 @@ elif command -v inotifywait >/dev/null 2>&1; then
     echo "[bus-watch] using inotifywait (Linux)"
     while inotifywait -q -e close_write "$FLAG" 2>/dev/null; do poll; done
 else
-    echo "[bus-watch] no watcher found — falling back to 5s poll loop"
+    echo "[bus-watch] no watcher found: falling back to 5s poll loop"
     echo "[bus-watch] install: brew install fswatch (macOS) | apt install inotify-tools (Linux)"
     while true; do
         if [ -f "$FLAG" ]; then
