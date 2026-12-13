@@ -1,8 +1,12 @@
 // delivery correctness: schema migrations, cursor atomicity, poll/unread parity, indexes
-use super::*;
 use crate::db::{MIGRATIONS, SCHEMA, init_schema, open_db_at, schema_version, short_id};
 use crate::mailbox::{MAILBOX_WHERE, TASKS_BASE, advance_cursor, insert_message, read_cursor, tool_poll, tool_send, unread_count};
 use crate::identity::{list_teams, tool_register};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::fs;
+use crate::pool;
 
 fn scratch(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ab-deliv-{}-{}", tag, short_id()));

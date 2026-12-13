@@ -5,12 +5,20 @@
 // up, and Claude Code starts a turn with that line even in an idle session. the model
 // never arms or re-arms anything
 
-use super::*;
 use std::io::Read as _;
 use crate::db::{bus_home, now_ms, open_db};
 use crate::mailbox::{MAILBOX_WHERE, read_cursor};
 use crate::identity::{cli_alias, cli_team, discover_identity, is_guest_team, mcp_identity};
 use crate::doorbell::{lock_path, watcher_pid};
+use serde_json::{Value, json};
+use rusqlite::{Connection, params};
+use std::path::{Path, PathBuf};
+use std::fs;
+use std::io;
+use crate::{hygiene, pool};
+use std::time::SystemTime;
+use std::collections::HashMap;
+use std::io::IsTerminal;
 
 const TICK_MS: u64 = 2000;
 // session ids remembered per Claude process: /clear starts a new one while the MCP

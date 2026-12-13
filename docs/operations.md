@@ -30,7 +30,7 @@ Running sessions keep the binary and identity they started with. Restart a sessi
 
 ## Roll out a bootstrap change
 
-The block that `install` writes to a repo's `CLAUDE.local.md` is the `BOOTSTRAP` raw string in `src/main.rs`. Changing it does nothing for repos that already have the old block until they are repaired.
+The block that `install` writes to a repo's `CLAUDE.local.md` is the `BOOTSTRAP` raw string in `src/install.rs`. Changing it does nothing for repos that already have the old block until they are repaired.
 
 1. Install the new binary.
 2. Find every repo with an agent-bus `.mcp.json`, skipping worktrees: `find -L <projects root> -maxdepth 4 -name .mcp.json -not -path '*/.claude/worktrees/*'`. Repos deeper than the depth limit need a second pass.
@@ -71,7 +71,7 @@ When a repo is gone, remove its identity so it stops showing up as a recipient:
 
 ## Adding a CLI command
 
-`parse_args` returns flags and positionals. Boolean flags must be listed in `BOOL_FLAGS` so they don't swallow the next token. Every command is validated by `spec()` and `guard()`; an unknown flag, argument or command exits 2. A new command goes into `COMMANDS`, `spec()`, the dispatch and `usage()`.
+`parse_args` returns flags and positionals. Boolean flags must be listed in `BOOL_FLAGS` so they don't swallow the next token. Every command is validated by `spec()` and `guard()`; an unknown flag, argument or command exits 2. A new command goes into `COMMANDS`, `spec()` and `usage()` (all in `src/cli.rs`) and the dispatch in `main()` (`src/main.rs`).
 
 ## Testing notes
 

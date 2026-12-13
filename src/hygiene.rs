@@ -1,9 +1,14 @@
 // data hygiene: what a send may contain, which task states are finished, and
 // cleanup of leftover files in the inbox dir. nothing here deletes message rows.
-use super::*;
 use crate::db::{inbox_dir, open_db};
 use crate::identity::peer_exists;
 use crate::doorbell::watcher_pid;
+use serde_json::{Value, json};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use crate::pool;
+use std::fs;
+use std::collections::HashMap;
 
 // message types and lifecycle states a send may carry. the mcp schema documents
 // task|status|message and submitted|working|completed|failed|info; the rest are words

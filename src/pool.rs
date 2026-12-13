@@ -16,11 +16,15 @@
 // agent-bus version can deliver to it. the one-reply rule is applied when the pool
 // reads it (sweep_tickets), not when it is sent: an older sender can't be refused.
 
-use super::*;
 use std::io::{Read as _, Seek, SeekFrom};
 use crate::db::{flag_path, home_dir, inbox_dir, now_ms, short_id};
 use crate::mailbox::{advance_cursor, immediate, insert_message, read_cursor, resolve_to, tool_poll, tool_send, touch_doorbell, unread_count, write_receipts};
 use crate::identity::{is_claimable_boot_identity, is_guest_team, mark_seen};
+use crate::cli::ago;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+use std::fs;
 
 pub(crate) const POOL_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pool_members (

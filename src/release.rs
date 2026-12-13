@@ -5,10 +5,17 @@
 // replaced. `meta.min_version` lets a release refuse writes from older binaries.
 // manual: docs/release.md (`agent-bus help release`)
 
-use super::*;
 use crate::db::{db_path, home_dir, init_schema, now_ms, open_db};
+use crate::cli::{emit, plural};
+use serde_json::{Value, json};
+use rusqlite::{Connection, OptionalExtension, params};
+use std::path::{Path, PathBuf};
+use std::fs;
+use crate::pool;
+use std::io;
+use std::collections::HashMap;
 
-// migration v3 (main.rs MIGRATIONS). additive: binaries that don't know them ignore them
+// migration v3 (db.rs MIGRATIONS). additive: binaries that don't know them ignore them
 pub(crate) const RELEASE_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS procs (
     pid        INTEGER PRIMARY KEY,

@@ -1,11 +1,13 @@
 // agent-bus stats: read-only numbers about the bus. message volume sections follow
 // --since and --team; tasks, unread backlog and unregistered recipients describe the
 // bus as it is now, so --since does not hide an old open task
-use super::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use crate::db::{db_path, now_ms, open_db};
 use crate::mailbox::unread_count;
 use crate::identity::peer_exists;
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use crate::{hygiene, pool};
 
 const DAY_MS: i64 = 86_400_000;
 

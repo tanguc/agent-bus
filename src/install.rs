@@ -10,8 +10,9 @@ use std::io;
 use inquire::{InquireError, Select, Text};
 use rusqlite::Connection;
 use crate::identity::{list_aliases, list_teams, tool_register};
-use crate::{release, version_string};
+use crate::release;
 use std::io::{IsTerminal, Write};
+use crate::cli::version_string;
 
 pub(crate) fn session_hook_polls(path: &Path) -> bool {
     let Ok(s) = fs::read_to_string(path) else { return false };

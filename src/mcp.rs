@@ -1,4 +1,4 @@
-// MCP stdio plumbing kept out of main.rs: the session protocol served as
+// MCP stdio plumbing kept out of the command modules: the session protocol served as
 // `instructions`, protocol version negotiation and the per-line JSON-RPC guard
 // (parse errors, invalid requests, panics)
 
@@ -202,7 +202,7 @@ mod tests {
         assert!(serve_line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
     }
 
-    // lives here rather than in main.rs tests: the pointer replaced the long block
+    // lives here rather than in the install.rs tests: the pointer replaced the long block
     #[test]
     fn old_long_bootstrap_is_drift_and_repair_keeps_notes_and_identity() {
         let dir = std::env::temp_dir().join(format!("ab-ptr-{}", crate::db::short_id()));

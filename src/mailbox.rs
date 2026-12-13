@@ -5,9 +5,10 @@ use serde_json::{Value, json};
 use rusqlite::{Connection, OptionalExtension, params};
 use crate::db::{flag_path, now_ms, short_id};
 use std::fs;
-use crate::{ellipsis, hygiene, peer_exists, pool};
+use crate::{hygiene, pool};
 use std::collections::HashMap;
-use crate::identity::{GUEST_TEAM, all_peer_ids, expire_guests, is_guest_team, mark_seen, peer_ids_for_alias, peer_is_ephemeral};
+use crate::identity::{GUEST_TEAM, all_peer_ids, expire_guests, is_guest_team, mark_seen, peer_exists, peer_ids_for_alias, peer_is_ephemeral};
+use crate::cli::ellipsis;
 
 // recipient addressing: `to` -> (recipient_team, recipient_alias)
 //   "all"          -> (my_team, "*")   team broadcast
@@ -554,8 +555,7 @@ pub(crate) fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value>
 mod tests {
     use super::*;
     use crate::db::mem;
-    use crate::tool_register;
-    use crate::identity::{tool_delete_team, tool_peers, tool_unregister};
+    use crate::identity::{tool_delete_team, tool_peers, tool_register, tool_unregister};
 
     #[test]
     fn same_team_task_roundtrip() {
