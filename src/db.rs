@@ -95,9 +95,14 @@ pub(crate) fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
+// clock, pid and a counter: macos clock reads are only microsecond precise, so the
+// clock alone repeats for two calls in the same microsecond
 pub(crate) fn short_id() -> String {
-    let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
-    format!("{:08x}", n.wrapping_mul(2654435761) as u32)
+    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let c = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let t = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos() as u64;
+    let n = t ^ ((std::process::id() as u64) << 40) ^ c.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    format!("{:08x}", (n.wrapping_mul(2654435761) >> 16) as u32)
 }
 
 // ---------------------------------------------------------------- storage

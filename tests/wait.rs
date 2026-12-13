@@ -12,7 +12,10 @@ struct Bus {
 
 impl Bus {
     fn new() -> Bus {
-        let home = std::env::temp_dir().join(format!("ab-wait-{}-{}", std::process::id(), rand()));
+        // the counter keeps parallel tests apart: macos clock reads are only microsecond precise
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let home = std::env::temp_dir().join(format!("ab-wait-{}-{}-{}", std::process::id(), n, rand()));
         std::fs::create_dir_all(&home).unwrap();
         Bus { home }
     }
@@ -101,7 +104,7 @@ fn rings_on_new_mail_and_not_again_for_ignored_mail() {
     let pid = claude.id();
 
     let mut w = bus.wait(pid, "s1", "SessionStart", "startup");
-    assert!(settle(&mut w, 3).is_none(), "nothing unread, keeps waiting");
+    { let r = settle(&mut w, 3); assert!(r.is_none(), "nothing unread, keeps waiting: {:?}", r); }
     bus.send("hello");
     let (code, err) = settle(&mut w, 6).expect("rings on new mail");
     assert_eq!(code, 2);
@@ -109,7 +112,7 @@ fn rings_on_new_mail_and_not_again_for_ignored_mail() {
 
     // the turn ends without a poll: the next Stop waiter must not ring for the same mail
     let mut w = bus.wait(pid, "s1", "Stop", "");
-    assert!(settle(&mut w, 4).is_none(), "ignored mail does not ring twice");
+    { let r = settle(&mut w, 4); assert!(r.is_none(), "ignored mail does not ring twice: {:?}", r); }
     bus.send("again");
     let (code, err) = settle(&mut w, 6).expect("rings on newer mail");
     assert_eq!(code, 2);
@@ -118,7 +121,7 @@ fn rings_on_new_mail_and_not_again_for_ignored_mail() {
     // after a poll nothing is unread and the waiter waits
     bus.run(&["poll", "--team", "acme", "--as", "api"]);
     let mut w = bus.wait(pid, "s1", "Stop", "");
-    assert!(settle(&mut w, 3).is_none());
+    { let r = settle(&mut w, 3); assert!(r.is_none(), "kept waiting: {:?}", r); }
     kill(w);
     kill(claude);
 }
@@ -131,7 +134,7 @@ fn startup_backlog_does_not_wake_but_stop_backlog_does() {
     bus.send("left over");
 
     let mut w = bus.wait(pid, "s1", "SessionStart", "startup");
-    assert!(settle(&mut w, 3).is_none(), "a new session drains its backlog itself");
+    { let r = settle(&mut w, 3); assert!(r.is_none(), "a new session drains its backlog itself: {:?}", r); }
     kill(w);
 
     let other = fake_claude();
