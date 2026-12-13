@@ -29,6 +29,8 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod log;
+mod mcp;
 mod pool;
 
 // tests that repoint AGENT_BUS_HOME, or read back files under it, hold this lock
@@ -1155,6 +1157,7 @@ fn list_aliases(conn: &Connection, team: &str) -> Vec<String> {
 }
 
 fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Value) -> Value {
+    let before = (log::enabled() && name == "poll").then(|| log::cursors(conn, team, alias));
     let r: rusqlite::Result<Value> = match name {
         "guest"             => tool_guest(conn, team, alias, args),
         "register" if args["ephemeral"].as_bool().unwrap_or(false)
@@ -1177,10 +1180,12 @@ fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Valu
         "rename-team"       => tool_rename_team(conn, args["from"].as_str().unwrap_or(""), args["to"].as_str().unwrap_or("")),
         _ => return json!({"ok": false, "error": format!("unknown tool: {}", name)}),
     };
-    match r {
+    let out = match r {
         Ok(v)  => v,
         Err(e) => json!({"ok": false, "error": e.to_string()}),
-    }
+    };
+    log::tool(conn, team, alias, name, args, &out, before.as_ref());
+    out
 }
 
 // ---------------------------------------------------------------- pretty CLI output
@@ -1537,9 +1542,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "help",
-            "description": "The agent-bus manual for a topic (default: pools). Errors point at it with read: agent-bus help pools#<section>.",
+            "description": "The agent-bus manual for a topic (default: pools). bus: the session protocol in full (start, doorbells, addressing, tickets, peers). pools: master/worker roles and errors. Errors point at it with read: agent-bus help pools#<section>.",
             "inputSchema": {"type":"object","properties":{
-                "topic": {"type":"string","description":"pools"}
+                "topic": {"type":"string","description":"bus or pools"}
             }}
         },
         {
@@ -1561,11 +1566,12 @@ fn handle(conn: &Connection, team: &mut String, alias: &mut String, req: &Value)
     let params = &req["params"];
     match method {
         "initialize" => {
-            let proto = params["protocolVersion"].as_str().unwrap_or("2025-06-18");
+            let proto = mcp::negotiate(params["protocolVersion"].as_str());
             Some(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion": proto,
                 "capabilities":    {"tools":{}},
-                "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")}
+                "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")},
+                "instructions":    mcp::instructions(team, alias)
             }}))
         }
         "notifications/initialized" | "initialized" => None,
@@ -1616,11 +1622,7 @@ fn serve() {
         };
         let line = line.trim();
         if line.is_empty() { continue; }
-        let req: Value = match serde_json::from_str(line) {
-            Ok(v)  => v,
-            Err(_) => continue,
-        };
-        if let Some(resp) = handle(&conn, &mut team, &mut alias, &req) {
+        if let Some(resp) = mcp::respond(line, |req| handle(&conn, &mut team, &mut alias, req)) {
             let _ = writeln!(out, "{}", resp);
             let _ = out.flush();
         }
@@ -3049,6 +3051,7 @@ fn usage() -> &'static str {
      \x20                            --session watches one session's pool mailbox\n\
      pool [join [--name n] | take | give <name> | release] [--note ..]\n\
      \x20                            sessions of one repo: members, roles, master swap\n\
+     help bus                      session protocol reference (start, doorbells, sending)\n\
      help pools                    manual for pools (master/worker, tickets, errors)\n\
      prune [--days N] [--guests [--all]]\n\
      peers [--team t|*] [--unread]\n\
@@ -3089,7 +3092,7 @@ fn main() {
         let v = pool::tool_help(&json!({"topic": pos[0]}));
         match v["text"].as_str() {
             Some(t) => println!("{}", t),
-            None => { eprintln!("error: no help topic `{}` (try: agent-bus help pools)", pos[0]); std::process::exit(2); }
+            None => { eprintln!("error: no help topic `{}` (try: agent-bus help bus, agent-bus help pools)", pos[0]); std::process::exit(2); }
         }
         return;
     }
