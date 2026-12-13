@@ -321,7 +321,7 @@ fn set_master(
 }
 
 // file mirror of the master record so a doorbell can notice a swap without the db
-fn marker_path(team: &str, alias: &str) -> PathBuf {
+pub(crate) fn marker_path(team: &str, alias: &str) -> PathBuf {
     inbox_dir().join(team).join(format!("{}.master", alias))
 }
 

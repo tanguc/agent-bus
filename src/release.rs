@@ -287,6 +287,11 @@ impl Heartbeat {
         Heartbeat { conn, info, last_beat: now_ms(), rearm: rerun_cmd(&args) }
     }
 
+    // where an install renames the new binary in
+    pub(crate) fn exe_dir(&self) -> PathBuf {
+        Path::new(&self.info.exe).parent().map(Path::to_path_buf).unwrap_or_default()
+    }
+
     // Some(line) ends the watch
     pub(crate) fn tick(&mut self) -> Option<String> {
         if self.info.exe_state() != ExeState::Same {

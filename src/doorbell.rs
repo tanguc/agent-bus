@@ -5,6 +5,7 @@ use crate::db::{flag_path, inbox_dir, open_db};
 use std::fs;
 use std::collections::HashMap;
 use crate::identity::{cli_alias, cli_team};
+use crate::watch::{next_timeout, Watch, FALLBACK};
 use crate::{pool, release};
 
 pub(crate) fn lock_path(team: &str, alias: &str) -> PathBuf {
@@ -33,37 +34,42 @@ fn watch_doorbell<F: FnMut()>(
     tick: std::time::Duration,
     ring: F,
 ) {
-    watch_doorbell_guarded(flag, lock, pid, tick, ring, || None)
+    watch_doorbell_guarded(flag, lock, pid, || Watch::ticking(tick), ring, || None)
 }
 
 // stop() returning Some(line) ends the watch after printing that line; it runs before
 // the lock check so a replaced master learns why, even if the new master already took
 // over the external doorbell lock
-fn watch_doorbell_guarded<F: FnMut(), G: FnMut() -> Option<String>>(
+fn watch_doorbell_guarded<A: FnMut() -> Watch, F: FnMut(), G: FnMut() -> Option<String>>(
     flag: &Path,
     lock: &Path,
     pid: i32,
-    tick: std::time::Duration,
+    arm: A,
     ring: F,
     stop: G,
 ) {
-    watch_count(lock, pid, tick, || read_flag_count(flag), ring, stop)
+    watch_count(lock, pid, arm, || read_flag_count(flag), ring, stop)
 }
 
-fn watch_count<C: FnMut() -> i64, F: FnMut(), G: FnMut() -> Option<String>>(
+// arm() is called before every look, so a change that lands while looking is queued for
+// the next wait instead of lost
+fn watch_count<A: FnMut() -> Watch, C: FnMut() -> i64, F: FnMut(), G: FnMut() -> Option<String>>(
     lock: &Path,
     pid: i32,
-    tick: std::time::Duration,
+    mut arm: A,
     mut count: C,
     mut ring: F,
     mut stop: G,
 ) {
     let _ = fs::write(lock, pid.to_string());
+    let mut w = arm();
     let mut last = count();
     if last > 0 { ring(); }
 
+    let mut timeout = FALLBACK;
     loop {
-        std::thread::sleep(tick);
+        timeout = next_timeout(w.wait(timeout));
+        w = arm();
         if let Some(line) = stop() {
             println!("{}", line);
             if watcher_pid(lock) == Some(pid) { let _ = fs::remove_file(lock); }
@@ -77,12 +83,14 @@ fn watch_count<C: FnMut() -> i64, F: FnMut(), G: FnMut() -> Option<String>>(
 }
 
 // one watcher owns each identity. takeover changes the lock owner; the old watcher sees
-// that on its next tick and exits 0 instead of turning normal replacement into exit 143
+// the lock file change and exits 0 instead of turning normal replacement into exit 143.
+// it looks on every change to its files and at least every 30s, which also bounds the
+// heartbeat and the stale binary check (the binary's dir is watched too, so an install
+// by rename is seen at once)
 pub(crate) fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
     let team  = cli_team(flags);
     let alias = cli_alias(flags);
     let once  = flags.contains_key("once") || pos.first().map(|s| s == "check").unwrap_or(false);
-    let tick  = std::time::Duration::from_millis(2000);
 
     // pool doorbell: one per session, keyed by session id under the repo's pool
     if let Some(sid) = flags.get("session") {
@@ -97,10 +105,14 @@ pub(crate) fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
             return;
         }
         let mut hb = release::Heartbeat::start("doorbell", &format!("{}/{}", team, alias));
+        let lock = lock_path(&pk, sid);
+        // the team dir too: a ticket reply from an older sender creates a flag there
+        let dirs = [inbox_dir().join(&pk), inbox_dir().join(&team), hb.exe_dir()];
+        let files = [flag_path(&pk, sid), lock.clone()];
         watch_count(
-            &lock_path(&pk, sid),
+            &lock,
             std::process::id() as i32,
-            tick,
+            || Watch::arm(&dirs, &files, &[]),
             || pool::session_unread(&conn, &team, &alias, sid),
             ring,
             || hb.tick(),
@@ -126,11 +138,14 @@ pub(crate) fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
     let lock = lock_path(&team, &alias);
     let (t, a) = (team.clone(), alias.clone());
     let mut hb = release::Heartbeat::start("doorbell", &format!("{}/{}", team, alias));
+    // the master marker: a swap fences this doorbell off at once
+    let dirs = [inbox_dir().join(&team), hb.exe_dir()];
+    let files = [flag.clone(), lock.clone(), pool::marker_path(&team, &alias)];
     watch_doorbell_guarded(
         &flag,
         &lock,
         std::process::id() as i32,
-        tick,
+        || Watch::arm(&dirs, &files, &[]),
         || ring_doorbell(&team, &alias),
         move || pool::external_fence(&t, &a).or_else(|| hb.tick()),
     );
