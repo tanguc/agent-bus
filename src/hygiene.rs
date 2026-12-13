@@ -202,121 +202,143 @@ fn pool_master_exists(conn: &Connection, pool: &str) -> bool {
         .is_some()
 }
 
-// walks <inbox>/<dir>/<file>. flags with no owner, pid files of dead watchers and stale
-// master markers go; a dir left empty goes too. a live watcher's files are never touched.
-// anything not recognised is reported and left alone. junk dirs (a, t, once-xxxx, a name
-// with '<') need no list: their flags have no owner, so they empty out and go
-pub(crate) fn clean_inbox(conn: &Connection, inbox: &Path, fix: bool) -> Value {
-    let mut orphan_flags: Vec<String> = vec![];
-    let mut dead_pids: Vec<String> = vec![];
-    let mut stale_markers: Vec<String> = vec![];
-    let mut empty_dirs: Vec<String> = vec![];
-    let mut unrecognized: Vec<String> = vec![];
-    let mut live_kept = 0u64;
-    let mut failed: Vec<String> = vec![];
+#[derive(Default)]
+struct Plan {
+    orphan_flags: Vec<String>,
+    dead_pids: Vec<String>,
+    stale_markers: Vec<String>,
+    empty_dirs: Vec<String>,
+    unrecognized: Vec<String>,
+    live_kept: u64,
+    failed: Vec<String>,
+}
 
-    let mut dirs: Vec<PathBuf> = vec![];
-    if let Ok(rd) = fs::read_dir(inbox) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().to_string();
-            match e.file_type() {
-                Ok(t) if t.is_dir() => dirs.push(p),
-                _ => unrecognized.push(name),
-            }
-        }
-    }
-    dirs.sort();
-
-    for d in &dirs {
-        let dname = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let is_pool = pool::is_pool_team(&dname);
-        let mut remaining = 0usize;
-        let mut files: Vec<PathBuf> = vec![];
-        if let Ok(rd) = fs::read_dir(d) {
-            for e in rd.flatten() {
-                files.push(e.path());
-            }
-        }
-        files.sort();
-        for f in files {
-            let fname = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            let rel = format!("{}/{}", dname, fname);
-            let is_file = fs::symlink_metadata(&f).map(|m| m.is_file()).unwrap_or(false);
-            if !is_file {
-                unrecognized.push(rel);
-                remaining += 1;
-                continue;
-            }
-            let drop = if let Some(id) = fname.strip_suffix(".watcher.pid") {
-                let _ = id;
-                if watcher_alive(&f) {
-                    live_kept += 1;
-                    false
-                } else {
-                    dead_pids.push(rel.clone());
-                    true
-                }
-            } else if let Some(id) = fname.strip_suffix(".flag") {
-                let known = if is_pool { pool_member_exists(conn, &dname, id) } else { peer_exists(conn, &dname, id) };
-                if known {
-                    false
-                } else if watcher_alive(&d.join(format!("{}.watcher.pid", id))) {
-                    // someone is still listening here, the doorbell may predate its register
-                    false
-                } else {
-                    orphan_flags.push(rel.clone());
-                    true
-                }
-            } else if let Some(id) = fname.strip_suffix(".master") {
-                if pool_master_exists(conn, &pool::pool_key(&dname, id)) {
-                    false
-                } else {
-                    stale_markers.push(rel.clone());
-                    true
-                }
-            } else {
-                unrecognized.push(rel.clone());
-                false
-            };
-            if drop {
+// one dir level; returns how many entries stay. `rel` is the path under the inbox, `top`
+// the first component (team or pool key). a file's id is its path under `top` without
+// the suffix, so a nested leftover like team/astrub/client.flag has id astrub/client,
+// which no peer has
+fn walk_dir(conn: &Connection, dir: &Path, top: &str, rel: &str, fix: bool, plan: &mut Plan) -> usize {
+    let is_pool = pool::is_pool_team(top);
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+    entries.sort();
+    let mut remaining = 0usize;
+    for f in entries {
+        let fname = f.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let frel = if rel.is_empty() { fname.clone() } else { format!("{}/{}", rel, fname) };
+        let meta = match fs::symlink_metadata(&f) {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if meta.is_dir() {
+            let left = walk_dir(conn, &f, top, &frel, fix, plan);
+            if left == 0 {
+                plan.empty_dirs.push(format!("{}/{}", top, frel));
                 if fix {
-                    if let Err(e) = fs::remove_file(&f) {
-                        failed.push(format!("{}: {}", rel, e));
+                    if let Err(e) = fs::remove_dir(&f) {
+                        plan.failed.push(format!("{}/{}: {}", top, frel, e));
                         remaining += 1;
                     }
                 }
             } else {
                 remaining += 1;
             }
+            continue;
         }
-        if remaining == 0 {
-            empty_dirs.push(dname.clone());
+        let shown = format!("{}/{}", top, frel);
+        if !meta.is_file() {
+            plan.unrecognized.push(shown);
+            remaining += 1;
+            continue;
+        }
+        let sibling_pid = |stem: &str| f.with_file_name(format!("{}.watcher.pid", stem.rsplit('/').next().unwrap_or(stem)));
+        let drop = if fname.ends_with(".watcher.pid") {
+            if watcher_alive(&f) {
+                plan.live_kept += 1;
+                false
+            } else {
+                plan.dead_pids.push(shown.clone());
+                true
+            }
+        } else if let Some(stem) = fname.strip_suffix(".flag") {
+            let id = if rel.is_empty() { stem.to_string() } else { format!("{}/{}", rel, stem) };
+            let known = if is_pool { pool_member_exists(conn, top, &id) } else { peer_exists(conn, top, &id) };
+            if known || watcher_alive(&sibling_pid(stem)) {
+                // a live watcher may be listening before its agent registers
+                false
+            } else {
+                plan.orphan_flags.push(shown.clone());
+                true
+            }
+        } else if let Some(stem) = fname.strip_suffix(".master") {
+            let id = if rel.is_empty() { stem.to_string() } else { format!("{}/{}", rel, stem) };
+            if pool_master_exists(conn, &pool::pool_key(top, &id)) {
+                false
+            } else {
+                plan.stale_markers.push(shown.clone());
+                true
+            }
+        } else {
+            plan.unrecognized.push(shown.clone());
+            false
+        };
+        if drop && fix {
+            if let Err(e) = fs::remove_file(&f) {
+                plan.failed.push(format!("{}: {}", shown, e));
+                remaining += 1;
+            }
+        } else if !drop {
+            remaining += 1;
+        }
+    }
+    remaining
+}
+
+// flags with no owner, pid files of dead watchers and stale master markers go; a dir
+// left empty goes too. a live watcher's files are never touched, and anything that is
+// not a bus file is reported and left alone. junk dirs (a, t, once-xxxx, a name with
+// '<') need no list: their flags have no owner, so they empty out and go
+pub(crate) fn clean_inbox(conn: &Connection, inbox: &Path, fix: bool) -> Value {
+    let mut plan = Plan::default();
+    let mut tops: Vec<PathBuf> = vec![];
+    if let Ok(rd) = fs::read_dir(inbox) {
+        for e in rd.flatten() {
+            match e.file_type() {
+                Ok(t) if t.is_dir() => tops.push(e.path()),
+                _ => plan.unrecognized.push(e.file_name().to_string_lossy().to_string()),
+            }
+        }
+    }
+    tops.sort();
+    for d in &tops {
+        let top = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let left = walk_dir(conn, d, &top, "", fix, &mut plan);
+        if left == 0 {
+            plan.empty_dirs.push(top.clone());
             if fix {
                 if let Err(e) = fs::remove_dir(d) {
-                    failed.push(format!("{}: {}", dname, e));
+                    plan.failed.push(format!("{}: {}", top, e));
                 }
             }
         }
     }
-
     let removed = if fix {
-        (orphan_flags.len() + dead_pids.len() + stale_markers.len() + empty_dirs.len()).saturating_sub(failed.len())
+        (plan.orphan_flags.len() + plan.dead_pids.len() + plan.stale_markers.len() + plan.empty_dirs.len())
+            .saturating_sub(plan.failed.len())
     } else {
         0
     };
     json!({
-        "ok": failed.is_empty(),
+        "ok": plan.failed.is_empty(),
         "fixed": fix,
         "inbox": inbox.to_string_lossy(),
-        "orphan_flags": orphan_flags,
-        "dead_pid_files": dead_pids,
-        "stale_markers": stale_markers,
-        "empty_dirs": empty_dirs,
-        "unrecognized": unrecognized,
-        "live_watchers_kept": live_kept,
+        "orphan_flags": plan.orphan_flags,
+        "dead_pid_files": plan.dead_pids,
+        "stale_markers": plan.stale_markers,
+        "empty_dirs": plan.empty_dirs,
+        "unrecognized": plan.unrecognized,
+        "live_watchers_kept": plan.live_kept,
         "removed": removed,
-        "failed": failed,
+        "failed": plan.failed,
     })
 }
 
@@ -561,6 +583,7 @@ mod tests {
         put(&inbox, "a/c.flag", "1");
         put(&inbox, "once-1234/receiver.flag", "1");
         put(&inbox, "bad<name/to>.flag", "1");
+        put(&inbox, "team/astrub/client.flag", "1");
         fs::create_dir_all(inbox.join("flagtest")).unwrap();
         put(&inbox, "sergen/notes.txt", "not ours");
         fs::write(inbox.join("stray"), "x").unwrap();
@@ -570,16 +593,16 @@ mod tests {
         assert_eq!(walk(&inbox), before, "dry run must not touch anything");
         assert_eq!(v["fixed"], false);
         assert_eq!(v["removed"], 0);
-        assert_eq!(names(&v, "orphan_flags"), vec!["a/c.flag", "bad<name/to>.flag", "once-1234/receiver.flag", "sergen/ghost.flag", "sergen~kept/sid-old.flag"]);
+        assert_eq!(names(&v, "orphan_flags"), vec!["a/c.flag", "bad<name/to>.flag", "once-1234/receiver.flag", "sergen/ghost.flag", "sergen~kept/sid-old.flag", "team/astrub/client.flag"]);
         assert_eq!(names(&v, "dead_pid_files"), vec!["sergen/kept.watcher.pid"]);
         assert_eq!(names(&v, "stale_markers"), vec!["sergen/kept.master"]);
-        assert_eq!(names(&v, "empty_dirs"), vec!["a", "bad<name", "flagtest", "once-1234"]);
+        assert_eq!(names(&v, "empty_dirs"), vec!["a", "bad<name", "flagtest", "once-1234", "team/astrub", "team"]);
         assert_eq!(names(&v, "unrecognized"), vec!["stray", "sergen/notes.txt"]);
         assert_eq!(v["live_watchers_kept"], 1);
 
         let v = clean_inbox(&c, &inbox, true);
         assert_eq!(v["ok"], true);
-        assert_eq!(v["removed"], 5 + 1 + 1 + 4);
+        assert_eq!(v["removed"], 6 + 1 + 1 + 6);
         let after = walk(&inbox);
         assert!(after.contains(&"sergen/kept.flag".to_string()));
         assert!(after.contains(&"sergen/listening.flag".to_string()));
@@ -588,7 +611,7 @@ mod tests {
         assert!(after.contains(&"sergen/notes.txt".to_string()));
         assert!(!after.contains(&"sergen/kept.watcher.pid".to_string()));
         assert!(!after.contains(&"sergen/ghost.flag".to_string()));
-        assert!(!inbox.join("a").exists() && !inbox.join("flagtest").exists() && !inbox.join("bad<name").exists());
+        assert!(!inbox.join("a").exists() && !inbox.join("flagtest").exists() && !inbox.join("bad<name").exists() && !inbox.join("team").exists());
         // a second run finds nothing left to do
         let v = clean_inbox(&c, &inbox, true);
         assert_eq!(v["removed"], 0);
