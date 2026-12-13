@@ -413,28 +413,33 @@ fn resolve_to(to: &str, my_team: &str) -> (String, String) {
     }
 }
 
-// actionable unread for a peer: exactly the rows poll() would return next — messages
-// past the peer's cursor, addressed to it, minus its own broadcast echo. It MUST mirror
-// poll's WHERE clause and watermark; a receipt-based count diverges permanently once the
-// cursor advances past a message that never got a receipt, so the flag sticks positive
-// and the doorbell rings on mail poll() can no longer deliver.
-fn unread_count(conn: &Connection, team: &str, alias: &str) -> i64 {
-    let last: i64 = conn
+// the mailbox of team/alias past its cursor: direct mail plus team and global broadcasts,
+// minus its own broadcast echo. poll() delivers these rows and unread_count() counts
+// them from this one text. they once had separate copies and a receipt-based count,
+// which drifted from the cursor, stuck the flag positive and looped the doorbell.
+// ?1 team, ?2 alias, ?3 cursor
+const MAILBOX_WHERE: &str = "id > ?3 AND ( \
+       (recipient_team=?1 AND recipient_alias=?2) \
+       OR (recipient_alias='*' AND (recipient_team=?1 OR recipient_team='*') \
+           AND NOT (sender_team=?1 AND sender_alias=?2)) \
+     )";
+
+fn read_cursor(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<i64> {
+    Ok(conn
         .query_row(
             "SELECT last_id FROM cursors WHERE team=?1 AND alias=?2",
             params![team, alias],
             |r| r.get(0),
         )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+        .optional()?
+        .unwrap_or(0))
+}
+
+// actionable unread for a peer: exactly the rows poll() would return next
+fn unread_count(conn: &Connection, team: &str, alias: &str) -> i64 {
+    let last = read_cursor(conn, team, alias).unwrap_or(0);
     conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE id > ?3 AND ( \
-           (recipient_team=?1 AND recipient_alias=?2) \
-           OR (recipient_alias='*' AND (recipient_team=?1 OR recipient_team='*') \
-               AND NOT (sender_team=?1 AND sender_alias=?2)) \
-         )",
+        &format!("SELECT COUNT(*) FROM messages WHERE {}", MAILBOX_WHERE),
         params![team, alias, last],
         |r| r.get(0),
     ).unwrap_or(0)
@@ -515,6 +520,27 @@ fn task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+// the one writer of message rows. state defaults to submitted for a task and info for
+// anything else; no task_id starts a new thread. returns (id, task_id)
+fn insert_message(
+    conn: &Connection,
+    from: (&str, &str),
+    to: (&str, &str),
+    task_id: Option<&str>,
+    mtype: &str,
+    state: Option<&str>,
+    body: &str,
+) -> rusqlite::Result<(i64, String)> {
+    let state = state.unwrap_or(if mtype == "task" { "submitted" } else { "info" });
+    let task_id = task_id.map(|s| s.to_string()).unwrap_or_else(short_id);
+    conn.execute(
+        "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![task_id, from.0, from.1, to.0, to.1, mtype, state, body, now_ms()],
+    )?;
+    Ok((conn.last_insert_rowid(), task_id))
+}
+
 // ---------------------------------------------------------------- tools
 fn tool_register(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
     let card = args["card"].as_str();
@@ -579,16 +605,9 @@ fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqli
     }
     let body  = args["body"].as_str().unwrap_or("");
     let mtype = args["type"].as_str().unwrap_or("message");
-    let state = args["state"].as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-        if mtype == "task" { "submitted".into() } else { "info".into() }
-    });
-    let task_id = args["task_id"].as_str().map(|s| s.to_string()).unwrap_or_else(short_id);
-    conn.execute(
-        "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![task_id, team, alias, rt, ra, mtype, state, body, now_ms()],
+    let (id, task_id) = insert_message(
+        conn, (team, alias), (&rt, &ra), args["task_id"].as_str(), mtype, args["state"].as_str(), body,
     )?;
-    let id = conn.last_insert_rowid();
     mark_seen(conn, team, alias)?;
     touch_doorbell(conn, &rt, &ra, team, alias);
 
@@ -636,26 +655,14 @@ fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqli
 
 fn tool_poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Value> {
     mark_seen(conn, team, alias)?;
-    let last: i64 = conn
-        .query_row(
-            "SELECT last_id FROM cursors WHERE team=?1 AND alias=?2",
-            params![team, alias],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
-
-    // self-echo exclusion: broadcast messages sent by ME are excluded from MY poll
-    let mut stmt = conn.prepare(
+    let last = read_cursor(conn, team, alias)?;
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
-         FROM messages WHERE id > ?1 AND ( \
-           (recipient_team=?2 AND recipient_alias=?3) \
-           OR (recipient_alias='*' AND (recipient_team=?2 OR recipient_team='*') \
-               AND NOT (sender_team=?2 AND sender_alias=?3)) \
-         ) ORDER BY id",
-    )?;
+         FROM messages WHERE {} ORDER BY id",
+        MAILBOX_WHERE
+    ))?;
     let msgs: Vec<Value> = stmt
-        .query_map(params![last, team, alias], row_to_msg)?
+        .query_map(params![team, alias, last], row_to_msg)?
         .collect::<rusqlite::Result<Vec<_>>>()?;
 
     if let Some(lastmsg) = msgs.last() {
@@ -755,17 +762,19 @@ fn tool_peek(conn: &Connection, args: &Value) -> rusqlite::Result<Value> {
 // task rollup — latest state per task_id, using first message for from/to/type.
 // bounded: default filter is 'open' + a row LIMIT + a per-task body preview, so the
 // result stays small (the old default returned every task, all teams — a 2.2M blob).
+// first and last message of every thread; the GROUP BY reads idx_messages_task
+const TASKS_BASE: &str = "SELECT fm.task_id, fm.type, lm.state, \
+            fm.sender_team, fm.sender_alias, fm.recipient_team, fm.recipient_alias, \
+            lm.body, lm.created_at \
+            FROM messages fm \
+            INNER JOIN (SELECT task_id, MIN(id) first_id, MAX(id) last_id \
+                        FROM messages GROUP BY task_id) agg ON fm.id = agg.first_id \
+            INNER JOIN messages lm ON lm.id = agg.last_id";
+
 fn tool_tasks(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
     let filter = args["filter"].as_str().unwrap_or("open"); // was "all"
     let limit  = args["limit"].as_i64().unwrap_or(50).clamp(1, 1000);
-
-    let base = "SELECT fm.task_id, fm.type, lm.state, \
-                fm.sender_team, fm.sender_alias, fm.recipient_team, fm.recipient_alias, \
-                lm.body, lm.created_at \
-                FROM messages fm \
-                INNER JOIN (SELECT task_id, MIN(id) first_id, MAX(id) last_id \
-                            FROM messages GROUP BY task_id) agg ON fm.id = agg.first_id \
-                INNER JOIN messages lm ON lm.id = agg.last_id";
+    let base = TASKS_BASE;
 
     let mut tasks: Vec<Value> = match filter {
         "open" => {
@@ -992,15 +1001,14 @@ fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
         expired_guests = expire_guests(conn).unwrap_or(0);
         for o in &orphans {
             // append a terminal 'failed' back to the sender so they stop waiting
-            conn.execute(
-                "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-                 VALUES(?1,'bus','sync',?2,?3,'task','failed',?4,?5)",
-                params![
-                    o["task_id"].as_str().unwrap_or(""),
-                    o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""),
-                    format!("auto-failed by sync: recipient {} is no longer registered", o["to"].as_str().unwrap_or("?")),
-                    now_ms()
-                ],
+            insert_message(
+                conn,
+                ("bus", "sync"),
+                (o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or("")),
+                Some(o["task_id"].as_str().unwrap_or("")),
+                "task",
+                Some("failed"),
+                &format!("auto-failed by sync: recipient {} is no longer registered", o["to"].as_str().unwrap_or("?")),
             )?;
             touch_doorbell(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""), "bus", "sync");
             failed += 1;

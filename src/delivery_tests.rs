@@ -171,3 +171,140 @@ fn newer_schema_version_is_left_alone() {
     drop(c);
     let _ = fs::remove_dir_all(&d);
 }
+
+// same bus home as the other test modules, so flag files never land in ~/.agent-bus
+fn test_home() {
+    use std::sync::Once;
+    static O: Once = Once::new();
+    O.call_once(|| {
+        let d = std::env::temp_dir().join(format!("agent-bus-test-{}", std::process::id()));
+        std::env::set_var("AGENT_BUS_HOME", d);
+    });
+}
+
+fn mem_db() -> Connection {
+    test_home();
+    let c = Connection::open_in_memory().unwrap();
+    init_schema(&c).unwrap();
+    c
+}
+
+fn as_sid(sid: Option<&str>) {
+    pool::TEST_SID.with(|s| *s.borrow_mut() = sid.map(|x| x.to_string()));
+}
+
+fn plan(conn: &Connection, sql: &str, p: &[&dyn rusqlite::ToSql]) -> String {
+    let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {}", sql)).unwrap();
+    let rows = stmt.query_map(p, |r| r.get::<_, String>(3)).unwrap();
+    rows.flatten().collect::<Vec<_>>().join("\n")
+}
+
+// a plain SCAN of messages (or an alias of it) walks the whole table; a covering index
+// scan, or a scan of a subquery result, is fine
+fn assert_no_table_scan(p: &str) {
+    for line in p.lines() {
+        let table = line.strip_prefix("SCAN ").and_then(|r| r.split_whitespace().next());
+        let bad = matches!(table, Some("messages" | "fm" | "lm")) && !line.contains("INDEX");
+        assert!(!bad, "full scan in plan:\n{}", p);
+    }
+}
+
+#[test]
+fn hot_queries_use_indexes() {
+    let c = mem_db();
+    // no ANALYZE: the live db has no sqlite_stat1, so plans come from the default
+    // estimates, which treat an equality on an indexed column as selective
+    for i in 0..300 {
+        let (st, rt) = (format!("t{}", i % 5), format!("t{}", i % 13));
+        insert_message(&c, (&st, "s"), (&rt, &format!("r{}", i % 11)), None, "message", None, "x").unwrap();
+    }
+
+    let p = plan(&c, &format!("SELECT COUNT(*) FROM messages WHERE {}", MAILBOX_WHERE), &[&"t", &"r1", &0i64]);
+    assert!(p.contains("idx_messages_recipient"), "{}", p);
+    assert_no_table_scan(&p);
+
+    let pool_sql = format!(
+        "SELECT COUNT(*) FROM messages WHERE {} OR {}",
+        pool::POOL_WHERE,
+        pool::PENDING_TICKETS
+    );
+    let p = plan(&c, &pool_sql, &[&"t~a", &"sid", &0i64, &"t", &"a"]);
+    assert!(p.contains("idx_messages_recipient"), "{}", p);
+    assert!(p.contains("idx_pool_tickets_session"), "{}", p);
+    assert_no_table_scan(&p);
+
+    let p = plan(&c, pool::TICKET_MAIL, &[&"t", &"a~t-1"]);
+    assert!(p.contains("idx_messages_recipient"), "{}", p);
+    assert_no_table_scan(&p);
+
+    let p = plan(&c, &format!("{} ORDER BY lm.created_at DESC LIMIT 50", TASKS_BASE), &[]);
+    assert!(p.contains("idx_messages_task"), "{}", p);
+    assert_no_table_scan(&p);
+}
+
+fn body_list(v: &Value) -> Vec<String> {
+    v["messages"].as_array().unwrap().iter().map(|m| m["body"].as_str().unwrap().to_string()).collect()
+}
+
+#[test]
+fn unread_matches_poll_for_dm_and_broadcasts() {
+    let c = mem_db();
+    as_sid(None);
+    for (t, a) in [("repo", "app"), ("repo", "other"), ("infra", "home")] {
+        tool_register(&c, t, a, &json!({})).unwrap();
+    }
+    tool_send(&c, "infra", "home", &json!({"to": "repo/app", "body": "dm"})).unwrap();
+    tool_send(&c, "repo", "other", &json!({"to": "all", "body": "team"})).unwrap();
+    tool_send(&c, "infra", "home", &json!({"to": "*", "body": "global"})).unwrap();
+    tool_send(&c, "repo", "app", &json!({"to": "all", "body": "my own echo"})).unwrap();
+    tool_send(&c, "infra", "home", &json!({"to": "infra/home", "body": "not mine"})).unwrap();
+
+    let n = unread_count(&c, "repo", "app");
+    let p = tool_poll(&c, "repo", "app").unwrap();
+    assert_eq!(n, 3);
+    assert_eq!(p["count"].as_i64().unwrap(), n, "{}", p);
+    assert_eq!(unread_count(&c, "repo", "app"), 0);
+    assert_eq!(tool_poll(&c, "repo", "app").unwrap()["count"], 0);
+}
+
+#[test]
+fn unread_matches_poll_for_pool_and_tickets() {
+    let _g = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let c = mem_db();
+    as_sid(None);
+    tool_register(&c, "infra", "home", &json!({})).unwrap();
+    tool_register(&c, "repo", "app", &json!({})).unwrap();
+    as_sid(Some("m1"));
+    pool::tool_pool_join(&c, "repo", "app", &json!({"name": "boss"})).unwrap();
+    as_sid(Some("w1"));
+    pool::tool_pool_join(&c, "repo", "app", &json!({"name": "helper"})).unwrap();
+    as_sid(Some("m1"));
+    pool::tool_pool_role(&c, "repo", "app", &json!({"action": "take"})).unwrap();
+    pool::send(&c, "repo", "app", &json!({"to": "pool:helper", "body": "do x"})).unwrap();
+    pool::send(&c, "repo", "app", &json!({"to": "pool:*", "body": "fyi"})).unwrap();
+
+    // worker asks outside, the peer answers twice: one reply is the ticket's, one is forwarded
+    as_sid(Some("w1"));
+    let s = pool::send(&c, "repo", "app", &json!({"to": "infra/home", "body": "q?"})).unwrap();
+    let addr = s["ticket"].as_str().unwrap().to_string();
+    as_sid(None);
+    pool::send(&c, "infra", "home", &json!({"to": addr, "body": "answer"})).unwrap();
+    tool_send(&c, "infra", "home", &json!({"to": addr, "body": "second answer"})).unwrap();
+    tool_send(&c, "infra", "home", &json!({"to": "repo/app", "body": "external"})).unwrap();
+
+    as_sid(Some("w1"));
+    let n = pool::session_unread(&c, "repo", "app", "w1");
+    let p = pool::poll(&c, "repo", "app").unwrap();
+    assert_eq!(p["count"].as_i64().unwrap(), n, "{}", p);
+    assert!(body_list(&p).contains(&"answer".to_string()), "{}", p);
+    assert_eq!(pool::session_unread(&c, "repo", "app", "w1"), 0);
+
+    // the master: external mailbox plus its pool mailbox
+    as_sid(Some("m1"));
+    let n = unread_count(&c, "repo", "app") + pool::session_unread(&c, "repo", "app", "m1");
+    let p = pool::poll(&c, "repo", "app").unwrap();
+    assert_eq!(p["count"].as_i64().unwrap(), n, "{}", p);
+    assert!(body_list(&p).iter().any(|b| b.contains("second answer")), "{}", p);
+    assert_eq!(unread_count(&c, "repo", "app") + pool::session_unread(&c, "repo", "app", "m1"), 0);
+    as_sid(None);
+}
