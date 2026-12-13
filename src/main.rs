@@ -1474,7 +1474,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message. to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. A message that ends with a reply line gives a ticket address ('team/alias~t-<id>'); send your answer there, once. Anything sent after the first reply goes to the sender's repo instead. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
+            "description": "Send a message: the text goes in body (there is no message parameter). to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. A message that ends with a reply line gives a ticket address ('team/alias~t-<id>'); send your answer there, once. Anything sent after the first reply goes to the sender's repo instead. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
             "inputSchema": {"type":"object","required":["to","body"],"properties":{
                 "to":      {"type":"string"},
                 "body":    {"type":"string"},
@@ -1485,7 +1485,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "poll",
-            "description": "Fetch new messages since last poll; advances cursor. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
+            "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
             "inputSchema": {"type":"object","properties":{
                 "ack": {"type":"string","description":"optional, ignored — reserved; lets clients emit a well-formed arg"}
             }}
@@ -1509,7 +1509,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "peers",
-            "description": "List agents in my team (default), a named team, or everyone (team='*'). unread=true adds unread count per peer.",
+            "description": "List agents in my team (default), a named team, or everyone (team='*'). unread=true adds unread count per peer. Agents join at any time, so an earlier roster is stale: re-call with team='*' before deciding a peer is absent. Mail to an identity nobody holds yet is delivered once an agent registers under it.",
             "inputSchema": {"type":"object","properties":{
                 "team":   {"type":"string","description":"team name or '*' for all"},
                 "unread": {"type":"boolean","description":"include unread message count per peer"}
@@ -1526,7 +1526,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "pool_join",
-            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set; the repo behaves like before pools). Call again after the user renames the session.",
+            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set; the repo behaves like before pools). Arm every command in doorbells (the server instructions say how). Call again after the user renames the session.",
             "inputSchema": {"type":"object","properties":{
                 "name": {"type":"string","description":"optional fixed name; overrides the session title until another name is given"}
             }}
