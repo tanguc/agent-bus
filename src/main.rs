@@ -30,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod pool;
+mod release;
 
 // tests that repoint AGENT_BUS_HOME, or read back files under it, hold this lock
 #[cfg(test)]
@@ -123,6 +124,8 @@ fn short_id() -> String {
 fn init_schema(conn: &Connection) {
     conn.execute_batch(SCHEMA).expect("init schema");
     conn.execute_batch(pool::POOL_SCHEMA).expect("init pool schema");
+    // release safety tables (procs, meta), additive; see release::RELEASE_SCHEMA
+    conn.execute_batch(release::RELEASE_SCHEMA).expect("init release schema");
     migrate_schema(conn);
 }
 
@@ -1155,6 +1158,9 @@ fn list_aliases(conn: &Connection, team: &str) -> Vec<String> {
 }
 
 fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Value) -> Value {
+    if release::is_write_tool(name, args) {
+        if let Some(r) = release::old_code_refusal(conn, env!("CARGO_PKG_VERSION")) { return r; }
+    }
     let r: rusqlite::Result<Value> = match name {
         "guest"             => tool_guest(conn, team, alias, args),
         "register" if args["ephemeral"].as_bool().unwrap_or(false)
@@ -1537,9 +1543,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "help",
-            "description": "The agent-bus manual for a topic (default: pools). Errors point at it with read: agent-bus help pools#<section>.",
+            "description": "The agent-bus manual for a topic (default: pools). Errors point at it with read: agent-bus help <topic>#<section>.",
             "inputSchema": {"type":"object","properties":{
-                "topic": {"type":"string","description":"pools"}
+                "topic": {"type":"string","description":"pools or release"}
             }}
         },
         {
@@ -1607,6 +1613,8 @@ fn serve() {
     let mut alias = alias_env();
     let conn = open_db();
     eprintln!("[agent-bus] serve {}/{} db={}", team, alias, db_path().display());
+    let me = release::ProcInfo::current("serve", &format!("{}/{}", team, alias));
+    release::serve_heartbeat(me.clone());
     let stdin = io::stdin();
     let mut out = io::stdout();
     for line in stdin.lock().lines() {
@@ -1620,11 +1628,15 @@ fn serve() {
             Ok(v)  => v,
             Err(_) => continue,
         };
-        if let Some(resp) = handle(&conn, &mut team, &mut alias, &req) {
+        if let Some(mut resp) = handle(&conn, &mut team, &mut alias, &req) {
+            if req["method"] == "tools/call" {
+                if let Some(note) = release::serve_stale_note(&me) { release::annotate_stale(&mut resp, &note); }
+            }
             let _ = writeln!(out, "{}", resp);
             let _ = out.flush();
         }
     }
+    release::remove_proc(&conn, me.pid);
 }
 
 // ---------------------------------------------------------------- CLI client
@@ -1974,13 +1986,14 @@ fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
             if pool::session_unread(&conn, &team, &alias, sid) > 0 { ring(); }
             return;
         }
+        let mut hb = release::Heartbeat::start("doorbell", &format!("{}/{}", team, alias));
         watch_count(
             &lock_path(&pk, sid),
             std::process::id() as i32,
             tick,
             || pool::session_unread(&conn, &team, &alias, sid),
             ring,
-            || None,
+            || hb.tick(),
         );
         return;
     }
@@ -2002,13 +2015,14 @@ fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
 
     let lock = lock_path(&team, &alias);
     let (t, a) = (team.clone(), alias.clone());
+    let mut hb = release::Heartbeat::start("doorbell", &format!("{}/{}", team, alias));
     watch_doorbell_guarded(
         &flag,
         &lock,
         std::process::id() as i32,
         tick,
         || ring_doorbell(&team, &alias),
-        move || pool::external_fence(&t, &a),
+        move || pool::external_fence(&t, &a).or_else(|| hb.tick()),
     );
 }
 
@@ -2164,7 +2178,7 @@ fn cli_doctor(flags: &HashMap<String, String>) {
         if matches {
             checks.push(json!({"check":"config","status":"ok","note":format!("{}/{}", et, ea)}));
         } else if flags.contains_key("repair") {
-            let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_string()).unwrap_or_else(|_| "agent-bus".into());
+            let exe = release::installed_exe();
             write_mcp_config(&cwd.to_string_lossy(), et, ea, &exe);
             if let Ok(canon) = cwd.canonicalize() { add_git_excludes(&canon); }
             checks.push(json!({"check":"config","status":"warn",
@@ -2261,24 +2275,23 @@ fn cli_doctor(flags: &HashMap<String, String>) {
     // 5. peer staleness + open tasks (only if db exists)
     if db.exists() {
         let conn = open_db();
-        let stale_threshold = now_ms() - 3_600_000;
-        let mut stmt = conn
-            .prepare(
-                "SELECT team || '/' || alias FROM peers                  WHERE last_seen < ?1 AND team != ?2 AND IFNULL(ephemeral,0)=0",
-            )
-            .unwrap();
-        let stale: Vec<String> = stmt
-            .query_map(params![stale_threshold, GUEST_TEAM], |r| r.get::<_, String>(0))
-            .unwrap()
-            .flatten()
-            .collect();
-        if stale.is_empty() {
-            checks.push(json!({"check":"peers_active","status":"ok"}));
-        } else {
-            checks.push(json!({"check":"peers_active","status":"warn","stale_1h":stale,"note":"not seen in 1h — may be offline"}));
+        // idle peers are normal; only ones with mail waiting need someone. the
+        // SessionStart hook (--quiet) skips this, it can't act on other repos
+        if !flags.contains_key("quiet") {
+            checks.push(peers_active_check(&conn, now_ms()));
         }
 
-        drop(stmt);
+        // running serve/doorbell processes, then the write floor
+        checks.extend(release::doctor_checks(
+            &conn,
+            env!("CARGO_PKG_VERSION"),
+            release::pid_alive,
+            flags.contains_key("repair"),
+        ));
+        let floor = release::min_version_check(&conn, env!("CARGO_PKG_VERSION"));
+        if floor["status"] == "fail" { all_ok = false; }
+        checks.push(floor);
+
         // fm.task_id must be qualified — bare `task_id` is ambiguous against agg and
         // the resulting SQL error used to be swallowed, always reporting 0 open
         let open: rusqlite::Result<i64> = conn.query_row(
@@ -2351,7 +2364,7 @@ fn cli_doctor(flags: &HashMap<String, String>) {
             .or_else(|| c["path"].as_str().map(String::from))
             .or_else(|| c["count"].as_i64().map(|n| format!("{} open", n)))
             .unwrap_or_default();
-        let stale = c["stale_1h"].as_array()
+        let stale = c["stale_1h"].as_array().or_else(|| c["procs"].as_array())
             .map(|a| a.iter().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", "))
             .unwrap_or_default();
 
@@ -2361,6 +2374,28 @@ fn cli_doctor(flags: &HashMap<String, String>) {
         println!("{}", line.trim_end());
     }
     if !all_ok { std::process::exit(1); }
+}
+
+// durable peers not seen for an hour that still have unread mail
+fn peers_active_check(conn: &Connection, now: i64) -> Value {
+    let ids: Vec<(String, String)> = conn
+        .prepare("SELECT team, alias FROM peers WHERE last_seen < ?1 AND team != ?2 AND IFNULL(ephemeral,0)=0 ORDER BY team, alias")
+        .and_then(|mut st| {
+            st.query_map(params![now - 3_600_000, GUEST_TEAM], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map(|rows| rows.flatten().collect())
+        })
+        .unwrap_or_default();
+    let waiting: Vec<String> = ids.iter()
+        .filter_map(|(t, a)| {
+            let n = unread_count(conn, t, a);
+            (n > 0).then(|| format!("{}/{} ({} unread)", t, a, n))
+        })
+        .collect();
+    if waiting.is_empty() {
+        json!({"check":"peers_active","status":"ok"})
+    } else {
+        json!({"check":"peers_active","status":"warn","stale_1h":waiting,"note":"idle for 1h with mail waiting"})
+    }
 }
 
 // ---------------------------------------------------------------- installer / wizard
@@ -2681,9 +2716,7 @@ fn add_git_excludes(target: &Path) {
 
 fn apply_install(tool: &str, team: &str, alias: &str, repo: &str, card: Option<&str>) {
     validate_install_target(repo);
-    let exe = std::env::current_exe()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|_| "agent-bus".into());
+    let exe = release::installed_exe();
     match tool {
         "claude"  => install_claude(repo, team, alias, &exe),
         "codex"   => install_codex(team, alias, &exe),
@@ -3031,6 +3064,7 @@ fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
         "pool"                 => (&["team", "as", "name", "note"], 2), // positionals: action [name]
         "sync"                 => (&["fix"], 0),
+        "min-version"          => (&["set"], 0),
         _                      => (&[], 0),
     }
 }
@@ -3050,6 +3084,7 @@ fn usage() -> &'static str {
      pool [join [--name n] | take | give <name> | release] [--note ..]\n\
      \x20                            sessions of one repo: members, roles, master swap\n\
      help pools                    manual for pools (master/worker, tickets, errors)\n\
+     help release                  installs, running binaries, min-version\n\
      prune [--days N] [--guests [--all]]\n\
      peers [--team t|*] [--unread]\n\
      roster                        alias for peers (my team)\n\
@@ -3065,6 +3100,7 @@ fn usage() -> &'static str {
      \x20                            --repair recreates a missing/mismatched .mcp.json\n\
      install-hook                  add a global SessionStart drift-check to ~/.claude/settings.json\n\
      sync [--fix]                  find bus-wide orphans (dead recipients/cursors); --fix reconciles\n\
+     min-version                   the oldest agent-bus allowed to write (agent-bus help release)\n\
      version\n\
      \n\
      --help    show this message           --json    print the raw JSON object\n\
@@ -3104,7 +3140,7 @@ fn main() {
         "prune", "peers", "roster", "teams", "create-team", "delete-team",
         "rename-team", "register", "guest", "unregister", "whoami",
         "doctor", "doorbell", "install-hook", "sync", "version", "--version", "-V",
-        "pool",
+        "pool", "min-version",
     ];
     if !COMMANDS.contains(&cmd) {
         eprintln!("error: unknown command `{}`\n", cmd);
@@ -3118,7 +3154,7 @@ fn main() {
     }
 
     match cmd {
-        "serve"               => serve(),
+        "serve"               => { release::guard_long_lived("serve"); serve() }
         "install"             => install(&flags),
         "send"                => cli_send(&flags),
         "poll"                => cli_poll(&flags),
@@ -3136,7 +3172,8 @@ fn main() {
         "unregister"          => cli_unregister(&flags, &pos),
         "whoami"              => cli_whoami(&flags),
         "doctor"              => cli_doctor(&flags),
-        "doorbell"            => cli_doorbell(&flags, &pos),
+        "doorbell"            => { release::guard_long_lived("doorbell"); cli_doorbell(&flags, &pos) }
+        "min-version"         => release::cli_min_version(&flags),
         "pool"                => cli_pool(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),
         "sync"                => cli_sync(&flags),

@@ -132,11 +132,9 @@ pub(crate) fn normalize_name(raw: &str) -> String {
     s.trim_end_matches('-').to_string()
 }
 
+// never a target/ path: the model re-arms whatever command it was handed
 fn exe() -> String {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "agent-bus".into())
+    crate::release::installed_exe()
 }
 
 pub(crate) fn pool_doorbell_cmd(team: &str, alias: &str, sid: &str) -> String {
@@ -1237,6 +1235,7 @@ pub(crate) fn tool_help(args: &Value) -> Value {
     let topic = args["topic"].as_str().unwrap_or("pools");
     match topic.split('#').next().unwrap_or("") {
         "pools" | "pool" | "" => json!({"ok": true, "topic": "pools", "text": MANUAL}),
+        "release" => json!({"ok": true, "topic": "release", "text": crate::release::MANUAL}),
         other => fail(
             "unknown_topic",
             format!("no help topic '{}'", other),
