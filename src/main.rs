@@ -26,6 +26,7 @@ mod log;
 mod mcp;
 mod pool;
 mod stats;
+mod wake;
 #[cfg(test)]
 mod delivery_tests;
 
@@ -1294,10 +1295,11 @@ fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Valu
         "rename-team"       => tool_rename_team(conn, args["from"].as_str().unwrap_or(""), args["to"].as_str().unwrap_or("")),
         _ => return json!({"ok": false, "error": format!("unknown tool: {}", name)}),
     };
-    let out = match r {
+    let mut out = match r {
         Ok(v)  => v,
         Err(e) => json!({"ok": false, "error": e.to_string()}),
     };
+    wake::annotate(name, &mut out);
     log::tool(conn, team, alias, name, args, &out, before.as_ref());
     out
 }
@@ -1685,7 +1687,7 @@ fn handle(conn: &Connection, team: &mut String, alias: &mut String, req: &Value)
                 "protocolVersion": proto,
                 "capabilities":    {"tools":{}},
                 "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")},
-                "instructions":    mcp::instructions(team, alias)
+                "instructions":    mcp::instructions_for(team, alias, wake::wired_here())
             }}))
         }
         "notifications/initialized" | "initialized" => None,
@@ -2332,6 +2334,20 @@ fn cli_doctor(flags: &HashMap<String, String>) {
                 "SessionStart hook is missing or stale — run 'agent-bus doctor --repair'"
             };
             checks.push(json!({"check":"session_hook","status":"warn","note":note}));
+        }
+
+        // opt-in per repo (agent-bus wake on): absent is info, never repaired into place
+        match wake::wired(&cwd, et, ea) {
+            wake::Wired::Yes => checks.push(json!({"check":"wake_hook","status":"ok"})),
+            wake::Wired::No => checks.push(json!({"check":"wake_hook","status":"info",
+                "note":"off: sessions re-arm Monitor doorbells. 'agent-bus wake on' wakes them through hooks instead (docs/wake.md)"})),
+            wake::Wired::Stale if flags.contains_key("repair") => {
+                let ok = wake::set_hooks(&cwd, et, ea, true).is_ok();
+                checks.push(json!({"check":"wake_hook","status":"warn",
+                    "note":if ok { "rewired the wait hooks for this identity" } else { "could not rewrite .claude/settings.local.json" }}));
+            }
+            wake::Wired::Stale => checks.push(json!({"check":"wake_hook","status":"warn",
+                "note":"wait hooks are stale (other identity or missing event) — run 'agent-bus doctor --repair'"})),
         }
 
         if bootstrap_is_canonical(&cwd, et, ea) {
@@ -3205,6 +3221,8 @@ fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "doctor"               => (&["team", "as", "quiet", "repair"], 0),
         "install-hook"         => (&[], 0),
         "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
+        "wait"                 => (&["team", "as", "session"], 0),
+        "wake"                 => (&["team", "as", "json"], 1), // positional: on | off | status
         "pool"                 => (&["team", "as", "name", "note"], 2), // positionals: action [name]
         "sync"                 => (&["fix"], 0),
         "clean"                => (&["fix"], 0),
@@ -3225,6 +3243,8 @@ fn usage() -> &'static str {
      tasks [--filter open|all|mine|for-me] [--limit N]   bounded rollup (default open, 50)\n\
      doorbell [--team t --as a] [--once] [--session id]   self-healing inbound-mail watcher;\n\
      \x20                            --session watches one session's pool mailbox\n\
+     wait [--team t --as a] [--session id]   asyncRewake hook: exits 2 with a BUS: line on new mail\n\
+     wake [on|off|status]          wire the wait hooks into this repo (docs/wake.md)\n\
      pool [join [--name n] | take | give <name> | release] [--note ..]\n\
      \x20                            sessions of one repo: members, roles, master swap\n\
      help bus                      session protocol reference (start, doorbells, sending)\n\
@@ -3286,7 +3306,7 @@ fn main() {
         "prune", "peers", "roster", "teams", "create-team", "delete-team",
         "rename-team", "register", "guest", "unregister", "whoami",
         "doctor", "doorbell", "install-hook", "sync", "version", "--version", "-V",
-        "pool", "clean", "stats",
+        "pool", "clean", "stats", "wait", "wake",
     ];
     if !COMMANDS.contains(&cmd) {
         eprintln!("error: unknown command `{}`\n", cmd);
@@ -3320,6 +3340,8 @@ fn main() {
         "whoami"              => cli_whoami(&flags),
         "doctor"              => cli_doctor(&flags),
         "doorbell"            => cli_doorbell(&flags, &pos),
+        "wait"                => wake::cli_wait(&flags),
+        "wake"                => wake::cli_wake(&flags, &pos),
         "pool"                => cli_pool(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),
         "sync"                => cli_sync(&flags),

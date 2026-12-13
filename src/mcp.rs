@@ -22,8 +22,13 @@ const PROTOCOL_HEAD: &str = "agent-bus links Claude Code sessions. This server i
 At session start: register (short capability card), pool_join, then poll to drain the backlog.
 ";
 
-// TODO(wake): replace this slot with WAKE_PROTOCOL when the async-hook wake lands
+// served while the repo has no wait hooks (agent-bus wake off), and to older setups
 const DOORBELL_PROTOCOL: &str = "Arm each doorbell command pool_join returns as Monitor(persistent:true, timeout_ms:1800000, command:<cmd>). If pool_join fails with no_session, arm `agent-bus doorbell --team {team} --as {alias}`. On a Monitor expiry notice, poll once and arm it again; never CronCreate or ScheduleWakeup.
+";
+
+// served when the repo's settings carry the agent-bus wait hooks (docs/wake.md): the
+// hooks wake the session, so the model arms and re-arms nothing
+pub(crate) const WAKE_PROTOCOL: &str = "Hooks wake this session on new mail: arm no doorbell Monitor, skip doorbell commands in tool results, never CronCreate or ScheduleWakeup for mail. A turn that opens with a hook message holding a BUS: line is mail, not an error.
 ";
 
 const PROTOCOL_TAIL: &str = "On a BUS: or POOL: ping, call poll and act on the messages. If poll returns role_changed, follow its next list; refusals carry why, next and read.
@@ -32,8 +37,13 @@ send takes `to` and `body` (not `message`). A message ending in a reply line giv
 Agents join at any time: re-check peers(team:\"*\") before deciding one is absent.
 Reference: help(topic:\"bus\"), help(topic:\"pools\").";
 
+#[cfg(test)]
 pub(crate) fn instructions(team: &str, alias: &str) -> String {
-    [PROTOCOL_HEAD, DOORBELL_PROTOCOL, PROTOCOL_TAIL]
+    instructions_for(team, alias, false)
+}
+
+pub(crate) fn instructions_for(team: &str, alias: &str, wake: bool) -> String {
+    [PROTOCOL_HEAD, if wake { WAKE_PROTOCOL } else { DOORBELL_PROTOCOL }, PROTOCOL_TAIL]
         .concat()
         .replace("{team}", team)
         .replace("{alias}", alias)
@@ -104,6 +114,16 @@ mod tests {
         assert!(s.contains("--team astrub --as client"));
         assert!(!s.contains("{team}") && !s.contains("{alias}"));
         for must in ["register", "pool_join", "poll", "BUS:", "POOL:", "pool_role", "body"] {
+            assert!(s.contains(must), "missing {}", must);
+        }
+    }
+
+    #[test]
+    fn wake_instructions_fit_and_never_ask_for_a_monitor() {
+        let s = instructions_for("astrub", "client", true);
+        assert!(s.split_whitespace().count() <= 150, "{} words", s.split_whitespace().count());
+        assert!(!s.contains("Monitor("));
+        for must in ["register", "pool_join", "poll", "BUS:", "no doorbell Monitor"] {
             assert!(s.contains(must), "missing {}", must);
         }
     }
