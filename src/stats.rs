@@ -5,6 +5,7 @@ use super::*;
 use std::collections::BTreeMap;
 use crate::db::{db_path, now_ms, open_db};
 use crate::mailbox::unread_count;
+use crate::identity::peer_exists;
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -417,6 +418,7 @@ pub(crate) fn cli_stats(flags: &HashMap<String, String>) {
 mod tests {
     use super::*;
     use crate::db::init_schema;
+    use crate::identity::tool_register;
 
     fn fixture() -> Connection {
         let c = Connection::open_in_memory().unwrap();

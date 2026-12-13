@@ -211,7 +211,7 @@ mod tests {
         let old = include_str!("../tests/fixtures/bootstrap-0.2.21.md");
         std::fs::write(&path, format!("# notes above\nkeep me\n\n{}\n## notes below\nidentity `wrong/one` in a note\n", old.trim_end())).unwrap();
 
-        assert_eq!(crate::discover_identity(&dir), Some(("astrub".into(), "client".into())));
+        assert_eq!(crate::identity::discover_identity(&dir), Some(("astrub".into(), "client".into())));
         assert!(!crate::bootstrap_is_canonical(&dir, "astrub", "client"));
         assert!(crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());
         assert!(crate::bootstrap_is_canonical(&dir, "astrub", "client"));
@@ -222,7 +222,7 @@ mod tests {
         assert!(!now.contains("Monitor("));
         assert_eq!(now.matches(crate::BLOCK_START).count(), 1);
         assert!(now.contains("run /mcp"));
-        assert_eq!(crate::discover_identity(&dir), Some(("astrub".into(), "client".into())));
+        assert_eq!(crate::identity::discover_identity(&dir), Some(("astrub".into(), "client".into())));
         let block = crate::bootstrap_block("astrub", "client");
         assert!(block.split_whitespace().count() < 50, "pointer is {} words", block.split_whitespace().count());
         assert!(!crate::refresh_bootstrap(&dir, "astrub", "client").unwrap());

@@ -9,6 +9,7 @@ use super::*;
 use std::io::Read as _;
 use crate::db::{bus_home, now_ms, open_db};
 use crate::mailbox::{MAILBOX_WHERE, read_cursor};
+use crate::identity::{cli_alias, cli_team, discover_identity, is_guest_team, mcp_identity};
 
 const TICK_MS: u64 = 2000;
 // session ids remembered per Claude process: /clear starts a new one while the MCP

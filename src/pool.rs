@@ -20,6 +20,7 @@ use super::*;
 use std::io::{Read as _, Seek, SeekFrom};
 use crate::db::{flag_path, home_dir, inbox_dir, now_ms, short_id};
 use crate::mailbox::{advance_cursor, immediate, insert_message, read_cursor, resolve_to, tool_poll, tool_send, touch_doorbell, unread_count, write_receipts};
+use crate::identity::{is_claimable_boot_identity, is_guest_team, mark_seen};
 
 pub(crate) const POOL_SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS pool_members (
@@ -1265,6 +1266,7 @@ mod tests {
     use super::*;
     use crate::db::init_schema;
     use crate::mailbox::tool_sync;
+    use crate::identity::tool_register;
 
     fn db() -> Connection {
         use std::sync::Once;

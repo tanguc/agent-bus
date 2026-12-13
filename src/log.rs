@@ -224,8 +224,8 @@ mod tests {
         let home = log_to_temp();
         let c = Connection::open_in_memory().unwrap();
         crate::db::init_schema(&c).unwrap();
-        crate::tool_register(&c, "t", "a", &json!({})).unwrap();
-        crate::tool_register(&c, "t", "b", &json!({})).unwrap();
+        crate::identity::tool_register(&c, "t", "a", &json!({})).unwrap();
+        crate::identity::tool_register(&c, "t", "b", &json!({})).unwrap();
         crate::call_tool(&c, "t", "a", "send", &json!({"to": "b", "body": "secret-body-text"}));
         crate::call_tool(&c, "t", "b", "poll", &json!({}));
         crate::call_tool(&c, "t", "a", "send", &json!({"body": "no to"}));

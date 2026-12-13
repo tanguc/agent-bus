@@ -2,6 +2,7 @@
 // cleanup of leftover files in the inbox dir. nothing here deletes message rows.
 use super::*;
 use crate::db::{inbox_dir, open_db};
+use crate::identity::peer_exists;
 
 // message types and lifecycle states a send may carry. the mcp schema documents
 // task|status|message and submitted|working|completed|failed|info; the rest are words
@@ -395,6 +396,7 @@ mod tests {
     use super::*;
     use crate::db::{bus_home, db_path, home_dir, init_schema, now_ms, refuse_real_home, short_id};
     use crate::mailbox::{tool_sync, tool_tasks};
+    use crate::identity::tool_register;
 
     fn tmp(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("ab-hyg-{}-{}-{}", tag, std::process::id(), short_id()));
