@@ -111,6 +111,11 @@ Every refusal has the same shape:
 | `ticket_expired` | a reply after 24 hours | same |
 | `ticket_unknown` | the ticket id does not exist | copy the address from the original message's last line |
 | `ticket_not_yours` | someone other than the recipient answers a ticket | write to the repo identity |
+| `bad_address` | `to` is not an alias, `team/alias`, `team:NAME`, `all`, `*`, `pool:NAME`, `pool:*` or a ticket address; names are letters, digits, `.`, `_`, `-` | fix the address; `peers(team: "*")` lists identities |
+| `bad_type` | `type` is not `task`, `status` or `message` | resend with one of them, or leave it out |
+| `bad_state` | `state` is not `submitted`, `working`, `accepted`, `info`, `completed`, `failed`, `done`, `closed`, `canceled` or `cancelled` | resend with one of them, or leave it out |
+| `bad_task_id` | `task_id` has spaces or markup characters | reuse the id from the original message, or leave it out |
+| `empty_body` | `body` is missing or blank | put the message text in `body` |
 
 ## CLI
 
@@ -125,3 +130,16 @@ agent-bus pool release
 agent-bus doorbell --team default --as my-repo --session <session id>   # pool doorbell
 agent-bus help pools              # this manual
 ```
+
+## design notes
+
+Why pools work the way they do, for anyone changing the code.
+
+- **One identity per repo, many sessions.** Without pools, sessions in one repo share a cursor, a doorbell lock and an inbox. Whoever polls first eats the other's mail, and the second doorbell displaces the first. A session can't message its own identity either, and guests can't message each other, so guests don't fix it.
+- **The pool is keyed by the repo identity.** Every session that boots with that identity joins the same pool, in any worktree, with no flag. A worktree has no `.mcp.json` of its own (it is untracked), so identity resolution falls back to the main checkout through `git rev-parse --git-common-dir`. No per-worktree install.
+- **Member key and name.** The key is the session id, stable across `--resume`; `--fork-session` is a new member. The display name is the last `custom-title` entry Claude Code wrote to the session transcript, normalized to lowercase `[a-z0-9-]`, 32 characters at most. That transcript format is internal to Claude Code, so a read failure falls back to the short id instead of failing the join. The title is re-read on every MCP start.
+- **Each member has its own cursor and doorbell lock.** That is what stops the mail and watcher stealing.
+- **The master record is the fence.** It stores the member, session id, epoch, time, how it changed and the note. External `poll` and `send` check the caller against it, so a stale master (an old session resumed the next day) is refused instead of reading mail it no longer owns.
+- **No automatic failover.** If the master is gone, external mail waits and the cursor doesn't move. The next master gets the backlog. Picking a master is the user's call, so the tools only change it when asked.
+- **Old agent-bus versions must keep working.** Other repos run older binaries until their sessions restart. Anything an outside agent has to send is a plain `team/alias` address that an old `resolve_to` delivers, which is why tickets are `team/alias~t-<id>`. Rules such as one reply per ticket are enforced on the reading side (`sweep_tickets`), never only at send time.
+- **Errors carry their own way out.** Every refusal has `why`, `next` and `read`. `read` points at a section of this manual, which ships inside the binary (`agent-bus help pools`), so the pointer always matches the running version and works offline.

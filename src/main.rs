@@ -1,20 +1,12 @@
-// agent-bus — minimal A2A-shaped message bus for coordinating CLI agent sessions.
+// agent-bus: minimal A2A-shaped message bus for coordinating CLI agent sessions.
 //
-//   agent-bus                           first-time interactive setup wizard
-//   agent-bus serve                     MCP stdio server
-//   agent-bus install [--tool ..]       non-interactive installer / wizard
-//   agent-bus send --to X --body Y      send a message
-//   agent-bus poll  [--as a] [--team t] fetch new messages, advance cursor
-//   agent-bus peek  [--limit N] [--task-id id] [--since-id N]  read-only; no cursor advance
-//   agent-bus tasks [--filter all|open|mine|for-me]
-//   agent-bus prune [--days N]          delete messages older than N days
-//   agent-bus peers [--team t|*] [--unread]
-//   agent-bus whoami                    print identity + config source
-//   agent-bus doctor                    check bus health
-//   agent-bus register [--card ..]
-//   agent-bus guest [--card ..] [--as slug] [--ttl hours]
-//   agent-bus teams
-//   agent-bus version
+// Run `agent-bus help` for the full command list. Main groups:
+//   setup:     (no args) wizard, install, install-hook, doctor [--repair], whoami, version
+//   server:    serve (MCP over stdio), doorbell (inbound-mail watcher)
+//   mail:      send, poll, peek, tasks, prune
+//   identity:  register, guest, unregister, peers/roster, teams, create-team,
+//              rename-team, delete-team, sync
+//   pools:     pool (join, take, give, release), help pools
 //
 // Identity = AGENT_BUS_TEAM/AGENT_BUS_ALIAS (MCP serve) or --team/--as (CLI).
 // Guests live under team `tmp` (ephemeral, TTL); claim only from default/unknown|cli.
@@ -29,7 +21,13 @@ use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+mod hygiene;
+mod log;
+mod mcp;
 mod pool;
+mod stats;
+#[cfg(test)]
+mod delivery_tests;
 
 // tests that repoint AGENT_BUS_HOME, or read back files under it, hold this lock
 #[cfg(test)]
@@ -90,14 +88,33 @@ fn home_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
 }
 fn bus_home() -> PathBuf {
-    std::env::var("AGENT_BUS_HOME")
+    let p = std::env::var("AGENT_BUS_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| home_dir().join(".agent-bus"))
+        .unwrap_or_else(|_| home_dir().join(".agent-bus"));
+    #[cfg(test)]
+    refuse_real_home(&p);
+    p
 }
 fn db_path() -> PathBuf {
-    std::env::var("AGENT_BUS_DB")
+    let p = std::env::var("AGENT_BUS_DB")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| bus_home().join("bus.db"))
+        .unwrap_or_else(|_| bus_home().join("bus.db"));
+    #[cfg(test)]
+    refuse_real_home(&p);
+    p
+}
+
+// a test that reaches the live bus (db, flags, pid files) is a bug: stop it right there
+#[cfg(test)]
+fn refuse_real_home(p: &Path) {
+    let real = home_dir().join(".agent-bus");
+    let canon = |x: &Path| fs::canonicalize(x).unwrap_or_else(|_| x.to_path_buf());
+    if p.starts_with(&real) || canon(p).starts_with(canon(&real)) {
+        panic!(
+            "test resolved the bus home to the real {}; set AGENT_BUS_HOME to a temp dir first",
+            real.display()
+        );
+    }
 }
 fn inbox_dir() -> PathBuf {
     bus_home().join("inbox")
@@ -120,21 +137,66 @@ fn short_id() -> String {
 }
 
 // ---------------------------------------------------------------- storage
-fn init_schema(conn: &Connection) {
-    conn.execute_batch(SCHEMA).expect("init schema");
-    conn.execute_batch(pool::POOL_SCHEMA).expect("init pool schema");
-    migrate_schema(conn);
+// schema history is PRAGMA user_version: step N of MIGRATIONS brings the db to version N+1.
+// init_schema applies the missing steps in one IMMEDIATE transaction and writes nothing
+// once the db is current. to add tables (procs, meta, ...) append a new step at the end;
+// never edit or reorder a shipped one. keep steps additive: binaries up to 0.2.21 ignore
+// user_version and run their own CREATE IF NOT EXISTS batch on every open of the same db
+type Migration = fn(&Connection) -> rusqlite::Result<()>;
+const MIGRATIONS: &[Migration] = &[migrate_baseline, migrate_indexes];
+
+// v1: the shape 0.2.21 built on every open. idempotent, so it also lifts any older db
+// (pre-teams, pre-guests, pre-pools) that never had a user_version
+fn migrate_baseline(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCHEMA)?;
+    conn.execute_batch(pool::POOL_SCHEMA)?;
+    add_column(conn, "peers", "ephemeral", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column(conn, "peers", "expires_at", "INTEGER")?;
+    add_column(conn, "pool_tickets", "msg_id", "INTEGER")?;
+    add_column(conn, "pool_tickets", "delivered_at", "INTEGER")?;
+    Ok(())
 }
 
-// additive columns for guest identities; ignore if already present
-fn migrate_schema(conn: &Connection) {
-    let _ = conn.execute(
-        "ALTER TABLE peers ADD COLUMN ephemeral INTEGER NOT NULL DEFAULT 0",
-        [],
-    );
-    let _ = conn.execute("ALTER TABLE peers ADD COLUMN expires_at INTEGER", []);
-    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN msg_id INTEGER", []);
-    let _ = conn.execute("ALTER TABLE pool_tickets ADD COLUMN delivered_at INTEGER", []);
+// v2: indexes for the mailbox, pool doorbell, ticket sweep and task rollup queries,
+// which otherwise scan all of messages (kept forever) on every poll and doorbell tick
+fn migrate_indexes(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient_team, recipient_alias, id);
+         CREATE INDEX IF NOT EXISTS idx_messages_task ON messages(task_id, id);
+         CREATE INDEX IF NOT EXISTS idx_pool_tickets_session ON pool_tickets(pool, session_id);",
+    )
+}
+
+fn add_column(conn: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {
+    let has = conn
+        .prepare(&format!("SELECT 1 FROM pragma_table_info('{}') WHERE name=?1", table))?
+        .exists(params![col])?;
+    if !has {
+        conn.execute(&format!("ALTER TABLE {} ADD COLUMN {} {}", table, col, decl), [])?;
+    }
+    Ok(())
+}
+
+fn schema_version(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+}
+
+fn init_schema(conn: &Connection) -> rusqlite::Result<()> {
+    let target = MIGRATIONS.len() as i64;
+    // a newer binary may have migrated further; its steps are additive, so carry on
+    if schema_version(conn)? >= target {
+        return Ok(());
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    // re-read under the lock: another process may have migrated while we waited
+    let from = schema_version(&tx)?;
+    for step in MIGRATIONS.iter().skip(from.max(0) as usize) {
+        step(&tx)?;
+    }
+    if from < target {
+        tx.pragma_update(None, "user_version", target)?;
+    }
+    tx.commit()
 }
 
 const GUEST_TEAM: &str = "tmp";
@@ -319,10 +381,20 @@ fn tool_guest(
 fn open_db() -> Connection {
     fs::create_dir_all(bus_home()).ok();
     fs::create_dir_all(inbox_dir()).ok();
-    let conn = Connection::open(db_path()).expect("open bus.db");
+    match open_db_at(&db_path()) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("agent-bus: cannot open {}: {}", db_path().display(), e);
+            std::process::exit(1);
+        }
+    }
+}
+
+fn open_db_at(path: &Path) -> rusqlite::Result<Connection> {
+    let conn = Connection::open(path)?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA busy_timeout=5000;").ok();
-    init_schema(&conn);
-    conn
+    init_schema(&conn)?;
+    Ok(conn)
 }
 
 // touch presence only — never create the peer. inserting here conjured card-less ghost
@@ -356,28 +428,33 @@ fn resolve_to(to: &str, my_team: &str) -> (String, String) {
     }
 }
 
-// actionable unread for a peer: exactly the rows poll() would return next — messages
-// past the peer's cursor, addressed to it, minus its own broadcast echo. It MUST mirror
-// poll's WHERE clause and watermark; a receipt-based count diverges permanently once the
-// cursor advances past a message that never got a receipt, so the flag sticks positive
-// and the doorbell rings on mail poll() can no longer deliver.
-fn unread_count(conn: &Connection, team: &str, alias: &str) -> i64 {
-    let last: i64 = conn
+// the mailbox of team/alias past its cursor: direct mail plus team and global broadcasts,
+// minus its own broadcast echo. poll() delivers these rows and unread_count() counts
+// them from this one text. they once had separate copies and a receipt-based count,
+// which drifted from the cursor, stuck the flag positive and looped the doorbell.
+// ?1 team, ?2 alias, ?3 cursor
+const MAILBOX_WHERE: &str = "id > ?3 AND ( \
+       (recipient_team=?1 AND recipient_alias=?2) \
+       OR (recipient_alias='*' AND (recipient_team=?1 OR recipient_team='*') \
+           AND NOT (sender_team=?1 AND sender_alias=?2)) \
+     )";
+
+fn read_cursor(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<i64> {
+    Ok(conn
         .query_row(
             "SELECT last_id FROM cursors WHERE team=?1 AND alias=?2",
             params![team, alias],
             |r| r.get(0),
         )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+        .optional()?
+        .unwrap_or(0))
+}
+
+// actionable unread for a peer: exactly the rows poll() would return next
+fn unread_count(conn: &Connection, team: &str, alias: &str) -> i64 {
+    let last = read_cursor(conn, team, alias).unwrap_or(0);
     conn.query_row(
-        "SELECT COUNT(*) FROM messages WHERE id > ?3 AND ( \
-           (recipient_team=?1 AND recipient_alias=?2) \
-           OR (recipient_alias='*' AND (recipient_team=?1 OR recipient_team='*') \
-               AND NOT (sender_team=?1 AND sender_alias=?2)) \
-         )",
+        &format!("SELECT COUNT(*) FROM messages WHERE {}", MAILBOX_WHERE),
         params![team, alias, last],
         |r| r.get(0),
     ).unwrap_or(0)
@@ -458,6 +535,27 @@ fn task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     }))
 }
 
+// the one writer of message rows. state defaults to submitted for a task and info for
+// anything else; no task_id starts a new thread. returns (id, task_id)
+fn insert_message(
+    conn: &Connection,
+    from: (&str, &str),
+    to: (&str, &str),
+    task_id: Option<&str>,
+    mtype: &str,
+    state: Option<&str>,
+    body: &str,
+) -> rusqlite::Result<(i64, String)> {
+    let state = state.unwrap_or(if mtype == "task" { "submitted" } else { "info" });
+    let task_id = task_id.map(|s| s.to_string()).unwrap_or_else(short_id);
+    conn.execute(
+        "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
+         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![task_id, from.0, from.1, to.0, to.1, mtype, state, body, now_ms()],
+    )?;
+    Ok((conn.last_insert_rowid(), task_id))
+}
+
 // ---------------------------------------------------------------- tools
 fn tool_register(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
     let card = args["card"].as_str();
@@ -522,16 +620,9 @@ fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqli
     }
     let body  = args["body"].as_str().unwrap_or("");
     let mtype = args["type"].as_str().unwrap_or("message");
-    let state = args["state"].as_str().map(|s| s.to_string()).unwrap_or_else(|| {
-        if mtype == "task" { "submitted".into() } else { "info".into() }
-    });
-    let task_id = args["task_id"].as_str().map(|s| s.to_string()).unwrap_or_else(short_id);
-    conn.execute(
-        "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![task_id, team, alias, rt, ra, mtype, state, body, now_ms()],
+    let (id, task_id) = insert_message(
+        conn, (team, alias), (&rt, &ra), args["task_id"].as_str(), mtype, args["state"].as_str(), body,
     )?;
-    let id = conn.last_insert_rowid();
     mark_seen(conn, team, alias)?;
     touch_doorbell(conn, &rt, &ra, team, alias);
 
@@ -578,48 +669,24 @@ fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqli
 }
 
 fn tool_poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Value> {
-    mark_seen(conn, team, alias)?;
-    let last: i64 = conn
-        .query_row(
-            "SELECT last_id FROM cursors WHERE team=?1 AND alias=?2",
-            params![team, alias],
-            |r| r.get(0),
-        )
-        .optional()?
-        .unwrap_or(0);
-
-    // self-echo exclusion: broadcast messages sent by ME are excluded from MY poll
-    let mut stmt = conn.prepare(
-        "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
-         FROM messages WHERE id > ?1 AND ( \
-           (recipient_team=?2 AND recipient_alias=?3) \
-           OR (recipient_alias='*' AND (recipient_team=?2 OR recipient_team='*') \
-               AND NOT (sender_team=?2 AND sender_alias=?3)) \
-         ) ORDER BY id",
-    )?;
-    let msgs: Vec<Value> = stmt
-        .query_map(params![last, team, alias], row_to_msg)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-
-    if let Some(lastmsg) = msgs.last() {
-        let newlast = lastmsg["id"].as_i64().unwrap();
-        conn.execute(
-            "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(team, alias) DO UPDATE SET last_id=?3",
-            params![team, alias, newlast],
-        )?;
-    }
-
-    // write receipts for all delivered messages
-    drop(stmt);
-    for msg in &msgs {
-        let mid = msg["id"].as_i64().unwrap_or(0);
-        conn.execute(
-            "INSERT OR IGNORE INTO receipts(message_id, reader_team, reader_alias, read_at) \
-             VALUES(?1, ?2, ?3, ?4)",
-            params![mid, team, alias, now_ms()],
-        )?;
-    }
+    let msgs = immediate(conn, || {
+        mark_seen(conn, team, alias)?;
+        let last = read_cursor(conn, team, alias)?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
+             FROM messages WHERE {} ORDER BY id",
+            MAILBOX_WHERE
+        ))?;
+        let msgs: Vec<Value> = stmt
+            .query_map(params![team, alias, last], row_to_msg)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let ids: Vec<i64> = msgs.iter().filter_map(|m| m["id"].as_i64()).collect();
+        if let Some(&top) = ids.last() {
+            advance_cursor(conn, team, alias, top)?;
+        }
+        write_receipts(conn, &ids, team, alias)?;
+        Ok(msgs)
+    })?;
 
     // refresh the flag to the post-drain count (0 once caught up), so a watcher
     // that reads the flag sees the drop instead of a stale positive
@@ -631,6 +698,41 @@ fn tool_poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Val
         "count": msgs.len(),
         "messages": msgs,
     }))
+}
+
+// run f in one BEGIN IMMEDIATE transaction, or in the caller's if one is already open.
+// taking the write lock before reading the cursor is what stops two pollers of one
+// mailbox from both reading the same cursor and getting the same messages
+fn immediate<T>(conn: &Connection, f: impl FnOnce() -> rusqlite::Result<T>) -> rusqlite::Result<T> {
+    if !conn.is_autocommit() {
+        return f();
+    }
+    let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
+    let out = f()?;
+    tx.commit()?;
+    Ok(out)
+}
+
+// a cursor only moves forward, whatever order concurrent writers commit in
+fn advance_cursor(conn: &Connection, team: &str, alias: &str, id: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
+         ON CONFLICT(team, alias) DO UPDATE SET last_id=MAX(last_id, excluded.last_id)",
+        params![team, alias, id],
+    )?;
+    Ok(())
+}
+
+fn write_receipts(conn: &Connection, ids: &[i64], team: &str, alias: &str) -> rusqlite::Result<()> {
+    let now = now_ms();
+    for id in ids {
+        conn.execute(
+            "INSERT OR IGNORE INTO receipts(message_id, reader_team, reader_alias, read_at) \
+             VALUES(?1, ?2, ?3, ?4)",
+            params![id, team, alias, now],
+        )?;
+    }
+    Ok(())
 }
 
 // read-only view — does NOT advance cursor or write receipts
@@ -698,22 +800,24 @@ fn tool_peek(conn: &Connection, args: &Value) -> rusqlite::Result<Value> {
 // task rollup — latest state per task_id, using first message for from/to/type.
 // bounded: default filter is 'open' + a row LIMIT + a per-task body preview, so the
 // result stays small (the old default returned every task, all teams — a 2.2M blob).
+// first and last message of every thread; the GROUP BY reads idx_messages_task
+const TASKS_BASE: &str = "SELECT fm.task_id, fm.type, lm.state, \
+            fm.sender_team, fm.sender_alias, fm.recipient_team, fm.recipient_alias, \
+            lm.body, lm.created_at \
+            FROM messages fm \
+            INNER JOIN (SELECT task_id, MIN(id) first_id, MAX(id) last_id \
+                        FROM messages GROUP BY task_id) agg ON fm.id = agg.first_id \
+            INNER JOIN messages lm ON lm.id = agg.last_id";
+
 fn tool_tasks(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
     let filter = args["filter"].as_str().unwrap_or("open"); // was "all"
     let limit  = args["limit"].as_i64().unwrap_or(50).clamp(1, 1000);
-
-    let base = "SELECT fm.task_id, fm.type, lm.state, \
-                fm.sender_team, fm.sender_alias, fm.recipient_team, fm.recipient_alias, \
-                lm.body, lm.created_at \
-                FROM messages fm \
-                INNER JOIN (SELECT task_id, MIN(id) first_id, MAX(id) last_id \
-                            FROM messages GROUP BY task_id) agg ON fm.id = agg.first_id \
-                INNER JOIN messages lm ON lm.id = agg.last_id";
+    let base = TASKS_BASE;
 
     let mut tasks: Vec<Value> = match filter {
         "open" => {
             // 'info' is a status state, not open work — must match doctor's open_tasks count
-            let sql = format!("{} WHERE lm.state NOT IN ('completed','failed','info') ORDER BY lm.created_at DESC LIMIT ?1", base);
+            let sql = format!("{} WHERE lm.state NOT IN ({}) ORDER BY lm.created_at DESC LIMIT ?1", base, hygiene::not_open_sql());
             let mut stmt = conn.prepare(&sql)?;
             let x = stmt.query_map(params![limit], task_row)?.collect::<rusqlite::Result<Vec<_>>>()?; x
         }
@@ -806,7 +910,12 @@ fn identity_from_settings(cwd: &Path) -> Option<(String, String)> {
 }
 
 fn identity_from_bootstrap(cwd: &Path) -> Option<(String, String)> {
-    let s = fs::read_to_string(cwd.join("CLAUDE.local.md")).ok()?;
+    let file = fs::read_to_string(cwd.join("CLAUDE.local.md")).ok()?;
+    // prefer our managed block, so a user note mentioning an identity cannot win
+    let s = match file.find(BLOCK_START) {
+        Some(b) => &file[b..],
+        None => file.as_str(),
+    };
     let i = s.find("identity `")?;
     let rest = &s[i + "identity `".len()..];
     let end = rest.find('`')?;
@@ -894,20 +1003,22 @@ fn global_hook_present() -> bool {
 fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
     let mut orphans: Vec<Value> = vec![];
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = conn.prepare(&format!(
             "SELECT a.task_id, fm.recipient_team, fm.recipient_alias, \
                     fm.sender_team, fm.sender_alias, lm.state \
              FROM messages fm \
              JOIN (SELECT task_id, MIN(id) fid, MAX(id) lid FROM messages GROUP BY task_id) a ON fm.id=a.fid \
              JOIN messages lm ON lm.id=a.lid \
-             WHERE lm.state IN ('submitted','working','accepted') AND fm.recipient_alias<>'*'",
-        )?;
+             WHERE lm.state NOT IN ({}) AND fm.recipient_alias<>'*'",
+            hygiene::not_open_sql()
+        ))?;
         let rows = stmt.query_map([], |r| Ok((
             r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?,
             r.get::<_, String>(3)?, r.get::<_, String>(4)?, r.get::<_, String>(5)?,
         )))?;
         for (task_id, rt, ra, st, sa, state) in rows.flatten() {
-            if !pool::is_pool_team(&rt) && !peer_exists(conn, &rt, &ra) {
+            // ticket addresses (alias~t-id) are answered through a pool, not a registered peer
+            if !pool::is_pool_team(&rt) && !ra.contains('~') && !peer_exists(conn, &rt, &ra) {
                 orphans.push(json!({
                     "task_id": task_id, "to": format!("{}/{}", rt, ra),
                     "from": format!("{}/{}", st, sa), "state": state,
@@ -935,17 +1046,19 @@ fn tool_sync(conn: &Connection, fix: bool) -> rusqlite::Result<Value> {
         expired_guests = expire_guests(conn).unwrap_or(0);
         for o in &orphans {
             // append a terminal 'failed' back to the sender so they stop waiting
-            conn.execute(
-                "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-                 VALUES(?1,'bus','sync',?2,?3,'task','failed',?4,?5)",
-                params![
-                    o["task_id"].as_str().unwrap_or(""),
-                    o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""),
-                    format!("auto-failed by sync: recipient {} is no longer registered", o["to"].as_str().unwrap_or("?")),
-                    now_ms()
-                ],
+            insert_message(
+                conn,
+                ("bus", "sync"),
+                (o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or("")),
+                Some(o["task_id"].as_str().unwrap_or("")),
+                "task",
+                Some("failed"),
+                &format!("auto-failed by sync: recipient {} is no longer registered", o["to"].as_str().unwrap_or("?")),
             )?;
-            touch_doorbell(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""), "bus", "sync");
+            // a ring for a sender that is not registered would only leave an orphan flag file
+            if peer_exists(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or("")) {
+                touch_doorbell(conn, o["_st"].as_str().unwrap_or(""), o["_sa"].as_str().unwrap_or(""), "bus", "sync");
+            }
             failed += 1;
         }
         for d in &dead {
@@ -1155,12 +1268,16 @@ fn list_aliases(conn: &Connection, team: &str) -> Vec<String> {
 }
 
 fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Value) -> Value {
+    let before = (log::enabled() && name == "poll").then(|| log::cursors(conn, team, alias));
     let r: rusqlite::Result<Value> = match name {
         "guest"             => tool_guest(conn, team, alias, args),
         "register" if args["ephemeral"].as_bool().unwrap_or(false)
                             => tool_guest(conn, team, alias, args),
         "register"          => tool_register(conn, team, alias, args),
-        "send"              => pool::send(conn, team, alias, args),
+        "send"              => match hygiene::validate_send(args) {
+                                   Some(refusal) => Ok(refusal),
+                                   None          => pool::send(conn, team, alias, args),
+                               },
         "poll"              => pool::poll(conn, team, alias),
         "pool_join"         => pool::tool_pool_join(conn, team, alias, args),
         "pool"              => pool::tool_pool(conn, team, alias),
@@ -1177,10 +1294,12 @@ fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Valu
         "rename-team"       => tool_rename_team(conn, args["from"].as_str().unwrap_or(""), args["to"].as_str().unwrap_or("")),
         _ => return json!({"ok": false, "error": format!("unknown tool: {}", name)}),
     };
-    match r {
+    let out = match r {
         Ok(v)  => v,
         Err(e) => json!({"ok": false, "error": e.to_string()}),
-    }
+    };
+    log::tool(conn, team, alias, name, args, &out, before.as_ref());
+    out
 }
 
 // ---------------------------------------------------------------- pretty CLI output
@@ -1464,7 +1583,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "send",
-            "description": "Send a message. to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. A message that ends with a reply line gives a ticket address ('team/alias~t-<id>'); send your answer there, once. Anything sent after the first reply goes to the sender's repo instead. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
+            "description": "Send a message: the text goes in body (there is no message parameter). to: alias (same team), 'team/alias' (cross-team), 'team:NAME' (broadcast), 'all' (my team), '*' (global). Pool addresses (sessions of this same repo, see pool_join): 'pool:<name>' for one session, 'pool:*' for all the others. A message that ends with a reply line gives a ticket address ('team/alias~t-<id>'); send your answer there, once. Anything sent after the first reply goes to the sender's repo instead. If this session is a pool worker (another session is master), an external send carries a one-shot ticket so the reply comes back to you; workers can't broadcast. type='task' for work requests with lifecycle tracking. If the recipient is not a registered peer the reply carries recipient_registered=false plus known_peers — re-check peers before assuming an agent is absent, since agents join dynamically. A refusal carries why, next (what to call) and read (manual section).",
             "inputSchema": {"type":"object","required":["to","body"],"properties":{
                 "to":      {"type":"string"},
                 "body":    {"type":"string"},
@@ -1475,7 +1594,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "poll",
-            "description": "Fetch new messages since last poll; advances cursor. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
+            "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires. Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
             "inputSchema": {"type":"object","properties":{
                 "ack": {"type":"string","description":"optional, ignored — reserved; lets clients emit a well-formed arg"}
             }}
@@ -1499,7 +1618,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "peers",
-            "description": "List agents in my team (default), a named team, or everyone (team='*'). unread=true adds unread count per peer.",
+            "description": "List agents in my team (default), a named team, or everyone (team='*'). unread=true adds unread count per peer. Agents join at any time, so an earlier roster is stale: re-call with team='*' before deciding a peer is absent. Mail to an identity nobody holds yet is delivered once an agent registers under it.",
             "inputSchema": {"type":"object","properties":{
                 "team":   {"type":"string","description":"team name or '*' for all"},
                 "unread": {"type":"boolean","description":"include unread message count per peer"}
@@ -1516,7 +1635,7 @@ fn tools_list() -> Value {
         },
         {
             "name": "pool_join",
-            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set; the repo behaves like before pools). Call again after the user renames the session.",
+            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set; the repo behaves like before pools). Arm every command in doorbells (the server instructions say how). Call again after the user renames the session.",
             "inputSchema": {"type":"object","properties":{
                 "name": {"type":"string","description":"optional fixed name; overrides the session title until another name is given"}
             }}
@@ -1537,9 +1656,9 @@ fn tools_list() -> Value {
         },
         {
             "name": "help",
-            "description": "The agent-bus manual for a topic (default: pools). Errors point at it with read: agent-bus help pools#<section>.",
+            "description": "The agent-bus manual for a topic (default: pools). bus: the session protocol in full (start, doorbells, addressing, tickets, peers). pools: master/worker roles and errors. Errors point at it with read: agent-bus help pools#<section>.",
             "inputSchema": {"type":"object","properties":{
-                "topic": {"type":"string","description":"pools"}
+                "topic": {"type":"string","description":"bus or pools"}
             }}
         },
         {
@@ -1561,11 +1680,12 @@ fn handle(conn: &Connection, team: &mut String, alias: &mut String, req: &Value)
     let params = &req["params"];
     match method {
         "initialize" => {
-            let proto = params["protocolVersion"].as_str().unwrap_or("2025-06-18");
+            let proto = mcp::negotiate(params["protocolVersion"].as_str());
             Some(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion": proto,
                 "capabilities":    {"tools":{}},
-                "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")}
+                "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")},
+                "instructions":    mcp::instructions(team, alias)
             }}))
         }
         "notifications/initialized" | "initialized" => None,
@@ -1616,11 +1736,7 @@ fn serve() {
         };
         let line = line.trim();
         if line.is_empty() { continue; }
-        let req: Value = match serde_json::from_str(line) {
-            Ok(v)  => v,
-            Err(_) => continue,
-        };
-        if let Some(resp) = handle(&conn, &mut team, &mut alias, &req) {
+        if let Some(resp) = mcp::respond(line, |req| handle(&conn, &mut team, &mut alias, req)) {
             let _ = writeln!(out, "{}", resp);
             let _ = out.flush();
         }
@@ -2282,9 +2398,12 @@ fn cli_doctor(flags: &HashMap<String, String>) {
         // fm.task_id must be qualified — bare `task_id` is ambiguous against agg and
         // the resulting SQL error used to be swallowed, always reporting 0 open
         let open: rusqlite::Result<i64> = conn.query_row(
-            "SELECT COUNT(DISTINCT fm.task_id) FROM messages fm \
-             INNER JOIN (SELECT task_id, MAX(id) last_id FROM messages GROUP BY task_id) agg ON fm.id=agg.last_id \
-             WHERE fm.state NOT IN ('completed','failed','info')",
+            &format!(
+                "SELECT COUNT(DISTINCT fm.task_id) FROM messages fm \
+                 INNER JOIN (SELECT task_id, MAX(id) last_id FROM messages GROUP BY task_id) agg ON fm.id=agg.last_id \
+                 WHERE fm.state NOT IN ({})",
+                hygiene::not_open_sql()
+            ),
             [],
             |r| r.get(0),
         );
@@ -2851,8 +2970,8 @@ fn install_claude(repo: &str, team: &str, alias: &str, exe: &str) {
     let mcp_path = write_mcp_config(repo, team, alias, exe);
     println!("wrote {}", mcp_path.display());
 
-    // the bootstrap hardcodes machine-specific inbox paths, so it belongs in
-    // CLAUDE.local.md — loaded right after CLAUDE.md, and never committed
+    // the bootstrap is per-machine, so it goes in CLAUDE.local.md: loaded right
+    // after CLAUDE.md and never committed
     let local = PathBuf::from(repo).join("CLAUDE.local.md");
     refresh_bootstrap(Path::new(repo), team, alias).expect("write CLAUDE.local.md");
     println!("wrote agent-bus bootstrap into {}", local.display());
@@ -2912,57 +3031,19 @@ fn print_copilot(team: &str, alias: &str, exe: &str) {
     println!("Then call poll() at the start of each turn (Copilot has no background watcher).");
 }
 
-// a raw string keeps the indentation that nests the markdown lists
 fn bootstrap_block(team: &str, alias: &str) -> String {
     BOOTSTRAP.replace("{team}", team).replace("{alias}", alias)
 }
 
+// only a pointer: the protocol itself ships as the MCP server's instructions, so
+// changing it no longer needs a fleet-wide doctor --repair. the identity line must
+// keep the exact `identity `team/alias`` form identity_from_bootstrap parses.
+// any older, longer block counts as drift and doctor --repair swaps it for this one
 const BOOTSTRAP: &str = r#"<!-- agent-bus-bootstrap -->
 ## agent-bus (cross-session coordination)
-This repo has the `agent-bus` MCP server, identity `{team}/{alias}`. Several Claude sessions
-can run in this repo (or its worktrees) at once: they share that identity through a pool.
-At session start:
-1. Call `mcp__agent-bus__register` with a short capability card.
-2. Call `mcp__agent-bus__pool_join`. It returns your name in the pool, your role and the
-   exact doorbell commands to arm:
-   - master: you handle the repo's external mail. Two doorbells: external and pool.
-   - worker: another session is master. You only see the pool. One doorbell.
-   - unassigned: no master is set and the repo works as before pools. Arm the pool
-     doorbell, and the external one unless another session here already runs it.
-3. Call `mcp__agent-bus__poll` to drain any backlog accumulated during the restart gap.
-4. Arm each doorbell command `pool_join` returned, one Monitor each:
-   ```
-   Monitor(persistent:true, timeout_ms:1800000, command: <doorbell command from pool_join>)
-   ```
-   If `pool_join` fails with `no_session`, arm the external doorbell instead:
-   `agent-bus doorbell --team {team} --as {alias}`.
-   A Monitor stops after 30 minutes at most. On its expiry notice, poll once and arm
-   the same Monitor once more. Never use CronCreate or ScheduleWakeup for this: cron
-   start times drift by a few minutes on purpose, so do not delete and recreate jobs.
-   The SessionStart hook runs doctor + `doorbell --once`, but never polls or marks
-   mail read. It checks pending mail without replacing the persistent watcher.
-5. On a `BUS:` or `POOL:` ping, call `mcp__agent-bus__poll` and act on the messages. Each
-   message has a channel: external (repo mail), pool (another session here) or ticket
-   (the one reply to a question you sent as a worker).
-6. Never call `mcp__agent-bus__pool_role` unless the user explicitly asks for it in this
-   session ("become master", "give master to api"). Never pick a master yourself.
-7. If `poll` returns `role_changed`, your role just changed: follow its `next` list. Every
-   refusal carries `why`, `next` and `read`: do what `next` says, or call
-   `mcp__agent-bus__help` for the manual.
-8. Send with `mcp__agent-bus__send`: to="alias" (same team), "team/alias" (cross-team),
-   "team:{team}" (broadcast), "pool:<name>" or "pool:*" (sessions of this repo). A message
-   that ends with a reply line gives a ticket address (`team/alias~t-<id>`): answer there,
-   once. As a worker, your external sends get such a line and the reply comes back to you.
-9. After the user renames this session, call `pool_join` again so the pool sees the name.
-10. `mcp__agent-bus__pool` lists the sessions here and their roles; `mcp__agent-bus__peers`
-    your team roster (team:"*" = everyone); `mcp__agent-bus__peek` read-only history;
-    `mcp__agent-bus__tasks` task rollup.
-11. Agents join at any time, so your roster is always stale. Before concluding a peer
-    does not exist, re-call `peers` with team:"*", never answer from an earlier roster.
-    If the user names a peer you have not seen, re-check first, then send anyway: mail to
-    a not-yet-registered identity is delivered once that agent registers under it. A
-    `send` reply carrying `recipient_registered: false` means the alias may be a typo:
-    compare it against `known_peers` in the same reply before retrying.
+This repo has the `agent-bus` MCP server, identity `{team}/{alias}`.
+The agent-bus MCP server instructions describe the session protocol; `help(topic: "bus")` has the details.
+If the agent-bus tools are missing, run /mcp.
 <!-- /agent-bus-bootstrap -->"#;
 
 // ---------------------------------------------------------------- arg parsing
@@ -2971,23 +3052,118 @@ At session start:
 // valueless flags must not swallow the next token, or `--unread foo` eats `foo`
 const BOOL_FLAGS: &[&str] = &["json", "help", "h", "unread", "no-interactive", "force", "fix", "quiet", "repair", "once", "all", "guests", "ephemeral"];
 
+#[cfg(test)]
 fn parse_args(args: &[String]) -> (HashMap<String, String>, Vec<String>) {
+    let (m, pos, _) = parse_args_checked(args);
+    (m, pos)
+}
+
+#[derive(Debug, PartialEq)]
+enum ArgErr { Repeated(String), MissingValue(String), BoolWithValue(String) }
+
+// a flag that takes a value always eats the next token, even one starting with
+// `--`, so `send --body "--x"` sends "--x" instead of body="true". `--flag=value`
+// works too. problems are collected, not fatal here: main reports them after
+// guard() so an unknown flag still gets the unknown-flag message first
+fn parse_args_checked(args: &[String]) -> (HashMap<String, String>, Vec<String>, Vec<ArgErr>) {
     let mut m = HashMap::new();
     let mut pos = Vec::new();
+    let mut errs = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if let Some(key) = args[i].strip_prefix("--") {
-            let takes_value = !BOOL_FLAGS.contains(&key)
-                && i + 1 < args.len()
-                && !args[i + 1].starts_with("--");
-            let val = if takes_value { i += 1; args[i].clone() } else { "true".into() };
-            m.insert(key.to_string(), val);
+        if let Some(raw) = args[i].strip_prefix("--") {
+            let (key, inline) = match raw.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (raw, None),
+            };
+            let val = if BOOL_FLAGS.contains(&key) {
+                if inline.is_some() { errs.push(ArgErr::BoolWithValue(key.into())); }
+                "true".to_string()
+            } else if let Some(v) = inline {
+                v
+            } else if i + 1 < args.len() {
+                i += 1;
+                args[i].clone()
+            } else {
+                errs.push(ArgErr::MissingValue(key.into()));
+                "true".to_string()
+            };
+            if m.insert(key.to_string(), val).is_some() {
+                errs.push(ArgErr::Repeated(key.into()));
+            }
         } else {
             pos.push(args[i].clone());
         }
         i += 1;
     }
-    (m, pos)
+    (m, pos, errs)
+}
+
+fn report_arg_errors(cmd: &str, errs: &[ArgErr]) {
+    let Some(e) = errs.first() else { return };
+    match e {
+        ArgErr::Repeated(k) => {
+            eprintln!("error: flag `--{}` given more than once for `agent-bus {}`", k, cmd);
+            eprintln!("       pass it once; repeated flags are not merged");
+        }
+        ArgErr::MissingValue(k) => {
+            eprintln!("error: flag `--{}` for `agent-bus {}` needs a value", k, cmd);
+            eprintln!("       try `agent-bus {} --help`", cmd);
+        }
+        ArgErr::BoolWithValue(k) => {
+            eprintln!("error: flag `--{}` for `agent-bus {}` takes no value", k, cmd);
+            eprintln!("       pass `--{}` alone", k);
+        }
+    }
+    std::process::exit(2);
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    fn parse(s: &[&str]) -> (HashMap<String, String>, Vec<String>, Vec<ArgErr>) {
+        parse_args_checked(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn value_flags_take_a_dash_dash_value() {
+        let (f, p, e) = parse(&["--to", "b", "--body", "--x"]);
+        assert_eq!(f["body"], "--x");
+        assert_eq!(f["to"], "b");
+        assert!(p.is_empty() && e.is_empty());
+        let (f, _, e) = parse(&["--body=--x", "--to=a=b"]);
+        assert_eq!(f["body"], "--x");
+        assert_eq!(f["to"], "a=b");
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn repeated_flag_is_an_error() {
+        let (f, _, e) = parse(&["--body", "a", "--body", "b"]);
+        assert_eq!(e, vec![ArgErr::Repeated("body".into())]);
+        assert_eq!(f["body"], "b");
+        let (_, _, e) = parse(&["--json", "--json"]);
+        assert_eq!(e, vec![ArgErr::Repeated("json".into())]);
+    }
+
+    #[test]
+    fn bool_flags_do_not_eat_the_next_token() {
+        let (f, p, e) = parse(&["--unread", "extra", "--force", "--team", "t"]);
+        assert_eq!(f["unread"], "true");
+        assert_eq!(f["force"], "true");
+        assert_eq!(f["team"], "t");
+        assert_eq!(p, vec!["extra".to_string()]);
+        assert!(e.is_empty());
+        let (_, _, e) = parse(&["--json=yes"]);
+        assert_eq!(e, vec![ArgErr::BoolWithValue("json".into())]);
+    }
+
+    #[test]
+    fn trailing_value_flag_needs_a_value() {
+        let (_, _, e) = parse(&["--to", "b", "--body"]);
+        assert_eq!(e, vec![ArgErr::MissingValue("body".into())]);
+    }
 }
 
 // reject typo'd flags and stray arguments rather than acting on a wrong target
@@ -3031,6 +3207,8 @@ fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
         "pool"                 => (&["team", "as", "name", "note"], 2), // positionals: action [name]
         "sync"                 => (&["fix"], 0),
+        "clean"                => (&["fix"], 0),
+        "stats"                => (&["since", "team"], 0),
         _                      => (&[], 0),
     }
 }
@@ -3049,6 +3227,7 @@ fn usage() -> &'static str {
      \x20                            --session watches one session's pool mailbox\n\
      pool [join [--name n] | take | give <name> | release] [--note ..]\n\
      \x20                            sessions of one repo: members, roles, master swap\n\
+     help bus                      session protocol reference (start, doorbells, sending)\n\
      help pools                    manual for pools (master/worker, tickets, errors)\n\
      prune [--days N] [--guests [--all]]\n\
      peers [--team t|*] [--unread]\n\
@@ -3065,6 +3244,9 @@ fn usage() -> &'static str {
      \x20                            --repair recreates a missing/mismatched .mcp.json\n\
      install-hook                  add a global SessionStart drift-check to ~/.claude/settings.json\n\
      sync [--fix]                  find bus-wide orphans (dead recipients/cursors); --fix reconciles\n\
+     clean [--fix]                 remove inbox leftovers (orphan flags, dead watcher pid files, empty\n\
+     \x20                            dirs); dry run unless --fix, never touches messages\n\
+     stats [--since DAYS] [--team T]   read-only bus statistics (volume, latency, tasks, backlog)\n\
      version\n\
      \n\
      --help    show this message           --json    print the raw JSON object\n\
@@ -3082,14 +3264,14 @@ fn main() {
 
     let argv: Vec<String> = std::env::args().collect();
     let cmd = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-    let (flags, pos) = parse_args(&argv[2.min(argv.len())..]);
+    let (flags, pos, arg_errs) = parse_args_checked(&argv[2.min(argv.len())..]);
 
     // --help anywhere wins, before any command runs or any prompt opens
     if cmd == "help" && pos.first().is_some() {
         let v = pool::tool_help(&json!({"topic": pos[0]}));
         match v["text"].as_str() {
             Some(t) => println!("{}", t),
-            None => { eprintln!("error: no help topic `{}` (try: agent-bus help pools)", pos[0]); std::process::exit(2); }
+            None => { eprintln!("error: no help topic `{}` (try: agent-bus help bus, agent-bus help pools)", pos[0]); std::process::exit(2); }
         }
         return;
     }
@@ -3104,7 +3286,7 @@ fn main() {
         "prune", "peers", "roster", "teams", "create-team", "delete-team",
         "rename-team", "register", "guest", "unregister", "whoami",
         "doctor", "doorbell", "install-hook", "sync", "version", "--version", "-V",
-        "pool",
+        "pool", "clean", "stats",
     ];
     if !COMMANDS.contains(&cmd) {
         eprintln!("error: unknown command `{}`\n", cmd);
@@ -3115,6 +3297,7 @@ fn main() {
     if !matches!(cmd, "" | "setup" | "version" | "--version" | "-V") {
         let (allowed, max_pos) = spec(cmd);
         guard(cmd, &flags, &pos, allowed, max_pos);
+        report_arg_errors(cmd, &arg_errs);
     }
 
     match cmd {
@@ -3140,6 +3323,8 @@ fn main() {
         "pool"                => cli_pool(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),
         "sync"                => cli_sync(&flags),
+        "clean"               => hygiene::cli_clean(&flags),
+        "stats"               => stats::cli_stats(&flags),
         "version" | "--version" | "-V" => println!("{}", version_string()),
         "" | "setup"          => wizard(),
         other => {
@@ -3163,7 +3348,7 @@ mod tests {
             std::env::set_var("AGENT_BUS_HOME", d);
         });
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         c
     }
 
@@ -3918,7 +4103,7 @@ mod tests {
         assert!(bootstrap_is_canonical(&dir, "astrub", "client"));
         let first = std::fs::read_to_string(&path).unwrap();
         assert!(first.contains("local notes"));
-        assert!(first.contains("agent-bus doorbell --team astrub --as client"));
+        assert!(first.contains("identity `astrub/client`"));
         assert!(!first.contains("while true; do stat"));
         assert!(!refresh_bootstrap(&dir, "astrub", "client").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);

@@ -372,7 +372,7 @@ fn touch(conn: &Connection, pool: &str, sid: &str, role: &str) {
 // ?1 pool, ?2 session id, ?3 cursor. pool messages follow the cursor; a ticket reply
 // does not, because an older sender can file it under an id the session's cursor has
 // already passed. it is tracked on the ticket instead (msg_id, then delivered_at)
-const POOL_WHERE: &str = "((id > ?3 AND recipient_team=?1 AND (recipient_alias=?2 \
+pub(crate) const POOL_WHERE: &str = "((id > ?3 AND recipient_team=?1 AND (recipient_alias=?2 \
      OR (recipient_alias='*' AND sender_alias != ?2))) \
      OR id IN (SELECT msg_id FROM pool_tickets WHERE pool=?1 AND session_id=?2 \
                AND msg_id IS NOT NULL AND delivered_at IS NULL))";
@@ -380,15 +380,11 @@ const POOL_WHERE: &str = "((id > ?3 AND recipient_team=?1 AND (recipient_alias=?
 // replies sitting on one of the session's open tickets, not yet swept. counted so
 // the doorbell rings for them (an older sender rings the wrong flag file).
 // ?1 pool, ?2 session id, ?4 repo team, ?5 repo alias
-const PENDING_TICKETS: &str = "(recipient_team=?4 AND recipient_alias IN \
+pub(crate) const PENDING_TICKETS: &str = "(recipient_team=?4 AND recipient_alias IN \
      (SELECT ?5 || '~t-' || id FROM pool_tickets WHERE pool=?1 AND session_id=?2 AND msg_id IS NULL))";
 
 fn cursor(conn: &Connection, pool: &str, sid: &str) -> i64 {
-    conn.query_row("SELECT last_id FROM cursors WHERE team=?1 AND alias=?2", params![pool, sid], |r| r.get(0))
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(0)
+    read_cursor(conn, pool, sid).unwrap_or(0)
 }
 
 fn pool_unread(conn: &Connection, pool: &str, sid: &str) -> i64 {
@@ -405,6 +401,10 @@ fn pool_unread(conn: &Connection, pool: &str, sid: &str) -> i64 {
 pub(crate) fn session_unread(conn: &Connection, team: &str, alias: &str, sid: &str) -> i64 {
     pool_unread(conn, &pool_key(team, alias), sid)
 }
+
+// everything ever sent to one ticket address. ?1 repo team, ?2 ticket alias
+pub(crate) const TICKET_MAIL: &str = "SELECT id, task_id, sender_team, sender_alias, type, state, body, created_at \
+     FROM messages WHERE recipient_team=?1 AND recipient_alias=?2 ORDER BY id";
 
 // give each ticket its one reply, and forward anything else sent to a ticket address
 // (a second reply, a late one, or one from another agent) to the repo's own mailbox,
@@ -423,10 +423,7 @@ fn sweep_tickets(conn: &Connection, pool: &str) -> rusqlite::Result<()> {
     for (tid, peer, expires_at, mut accepted) in tickets {
         let addr = ticket_alias(&alias, &tid);
         let msgs: Vec<(i64, String, String, String, String, String, String, i64)> = {
-            let mut stmt = conn.prepare(
-                "SELECT id, task_id, sender_team, sender_alias, type, state, body, created_at FROM messages \
-                 WHERE recipient_team=?1 AND recipient_alias=?2 ORDER BY id",
-            )?;
+            let mut stmt = conn.prepare(TICKET_MAIL)?;
             let rows = stmt
                 .query_map(params![team, addr], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
@@ -453,14 +450,14 @@ fn sweep_tickets(conn: &Connection, pool: &str) -> rusqlite::Result<()> {
                 accepted = Some(mid);
                 continue;
             };
-            conn.execute(
-                "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-                 VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                params![
-                    task_id, st, sa, team, alias, mtype, state,
-                    format!("[agent-bus: reply sent to ticket {}/{} forwarded here because {}]\n{}", team, addr, reason, body),
-                    now_ms()
-                ],
+            insert_message(
+                conn,
+                (&st, &sa),
+                (&team, &alias),
+                Some(&task_id),
+                &mtype,
+                Some(&state),
+                &format!("[agent-bus: reply sent to ticket {}/{} forwarded here because {}]\n{}", team, addr, reason, body),
             )?;
             // park the original so it is never swept again
             conn.execute(
@@ -497,19 +494,15 @@ fn post(
     ra: &str,
     args: &Value,
 ) -> rusqlite::Result<(i64, String)> {
-    let body = args["body"].as_str().unwrap_or("");
-    let mtype = args["type"].as_str().unwrap_or("message");
-    let state = args["state"]
-        .as_str()
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| if mtype == "task" { "submitted".into() } else { "info".into() });
-    let task_id = args["task_id"].as_str().map(|s| s.to_string()).unwrap_or_else(short_id);
-    conn.execute(
-        "INSERT INTO messages(task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at) \
-         VALUES(?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-        params![task_id, sender_team, sender_alias, pool, ra, mtype, state, body, now_ms()],
-    )?;
-    Ok((conn.last_insert_rowid(), task_id))
+    insert_message(
+        conn,
+        (sender_team, sender_alias),
+        (pool, ra),
+        args["task_id"].as_str(),
+        args["type"].as_str().unwrap_or("message"),
+        args["state"].as_str(),
+        args["body"].as_str().unwrap_or(""),
+    )
 }
 
 fn announce(conn: &Connection, pool: &str, body: String) {
@@ -520,6 +513,14 @@ fn announce(conn: &Connection, pool: &str, body: String) {
 }
 
 fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value>> {
+    let out = immediate(conn, || drain_locked(conn, pool, sid))?;
+    write_pool_flag(conn, pool, sid);
+    Ok(out)
+}
+
+// sweep, read and advance under one write lock, so two drains of one session can't
+// both return the same rows
+fn drain_locked(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value>> {
     sweep_tickets(conn, pool)?;
     let last = cursor(conn, pool, sid);
     let mut stmt = conn.prepare(&format!(
@@ -559,11 +560,7 @@ fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value
     }
     let top = out.iter().filter(|m| m["channel"] == "pool").filter_map(|m| m["id"].as_i64()).max();
     if let Some(top) = top.filter(|t| *t > last) {
-        conn.execute(
-            "INSERT INTO cursors(team, alias, last_id) VALUES(?1, ?2, ?3) \
-             ON CONFLICT(team, alias) DO UPDATE SET last_id=?3",
-            params![pool, sid, top],
-        )?;
+        advance_cursor(conn, pool, sid, top)?;
     }
     let now = now_ms();
     for m in out.iter().filter(|m| m["channel"] == "ticket") {
@@ -572,7 +569,9 @@ fn drain(conn: &Connection, pool: &str, sid: &str) -> rusqlite::Result<Vec<Value
             params![pool, m["id"].as_i64().unwrap_or(0), now],
         )?;
     }
-    write_pool_flag(conn, pool, sid);
+    // receipts for pool and ticket mail too, so read_by and delivery audits cover it
+    let ids: Vec<i64> = out.iter().filter_map(|m| m["id"].as_i64()).collect();
+    write_receipts(conn, &ids, pool, sid)?;
     Ok(out)
 }
 
@@ -1237,10 +1236,11 @@ pub(crate) fn tool_help(args: &Value) -> Value {
     let topic = args["topic"].as_str().unwrap_or("pools");
     match topic.split('#').next().unwrap_or("") {
         "pools" | "pool" | "" => json!({"ok": true, "topic": "pools", "text": MANUAL}),
+        "bus" => json!({"ok": true, "topic": "bus", "text": crate::mcp::BUS_MANUAL}),
         other => fail(
             "unknown_topic",
             format!("no help topic '{}'", other),
-            vec!["help(topic: \"pools\")".into()],
+            vec!["help(topic: \"bus\")".into(), "help(topic: \"pools\")".into()],
             "",
         ),
     }
@@ -1258,7 +1258,7 @@ mod tests {
             std::env::set_var("AGENT_BUS_HOME", d);
         });
         let c = Connection::open_in_memory().unwrap();
-        init_schema(&c);
+        init_schema(&c).unwrap();
         tool_register(&c, "repo", "app", &json!({})).unwrap();
         tool_register(&c, "infra", "home", &json!({})).unwrap();
         tool_register(&c, "infra", "dns", &json!({})).unwrap();
