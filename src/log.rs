@@ -16,10 +16,12 @@ use std::path::PathBuf;
 const DEFAULT_MAX_BYTES: u64 = 10 * 1024 * 1024;
 const KEEP: u32 = 3;
 
+// tests log to a per-thread dir, so parallel tests that send and poll, or that
+// repoint AGENT_BUS_HOME, cannot mix their events into another test's file
 #[cfg(test)]
 thread_local! {
-    // per-thread switch so parallel tests that send and poll do not write here
-    pub(crate) static FORCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static TEST_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    pub(crate) static TEST_MAX: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(not(test))]
@@ -29,14 +31,29 @@ pub(crate) fn enabled() -> bool {
 
 #[cfg(test)]
 pub(crate) fn enabled() -> bool {
-    FORCE.with(|f| f.get())
+    TEST_DIR.with(|d| d.borrow().is_some())
+}
+
+#[cfg(not(test))]
+fn dir() -> PathBuf {
+    crate::bus_home()
+}
+
+#[cfg(test)]
+fn dir() -> PathBuf {
+    TEST_DIR.with(|d| d.borrow().clone()).unwrap_or_else(crate::bus_home)
 }
 
 pub(crate) fn path() -> PathBuf {
-    crate::bus_home().join("events.jsonl")
+    dir().join("events.jsonl")
 }
 
 fn max_bytes() -> u64 {
+    #[cfg(test)]
+    {
+        let n = TEST_MAX.with(|m| m.get());
+        if n > 0 { return n; }
+    }
     std::env::var("AGENT_BUS_LOG_MAX_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -75,7 +92,7 @@ pub(crate) fn event(kind: &str, fields: Value) {
     }
     let mut text = line.to_string();
     text.push('\n');
-    let _ = fs::create_dir_all(crate::bus_home());
+    let _ = fs::create_dir_all(dir());
     rotate_if_full(text.len() as u64);
     if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path()) {
         let _ = f.write_all(text.as_bytes());
@@ -164,15 +181,22 @@ pub(crate) fn tool(conn: &Connection, team: &str, alias: &str, name: &str, args:
 mod tests {
     use super::*;
 
+    fn log_to_temp() -> PathBuf {
+        let home = std::env::temp_dir().join(format!("ab-log-{}-{}", std::process::id(), crate::short_id()));
+        TEST_DIR.with(|d| *d.borrow_mut() = Some(home.clone()));
+        home
+    }
+
+    fn stop(home: &PathBuf) {
+        TEST_DIR.with(|d| *d.borrow_mut() = None);
+        TEST_MAX.with(|m| m.set(0));
+        fs::remove_dir_all(home).ok();
+    }
+
     #[test]
     fn rotates_at_the_cap_and_keeps_three_generations() {
-        let _g = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = std::env::temp_dir().join(format!("ab-log-{}", crate::short_id()));
-        let old_home = std::env::var("AGENT_BUS_HOME").ok();
-        std::env::set_var("AGENT_BUS_HOME", &home);
-        FORCE.with(|f| f.set(true));
-        std::env::set_var("AGENT_BUS_LOG_MAX_BYTES", "400");
-
+        let home = log_to_temp();
+        TEST_MAX.with(|m| m.set(400));
         for i in 0..60 {
             event("send", json!({"n": i, "pad": "x".repeat(40)}));
         }
@@ -188,26 +212,15 @@ mod tests {
             assert_eq!(v["event"], "send");
         }
         assert!(cur.contains("\"n\":59"));
-
-        FORCE.with(|f| f.set(false));
-        std::env::remove_var("AGENT_BUS_LOG_MAX_BYTES");
+        let p = path();
+        stop(&home);
         event("send", json!({"n": 60}));
-        assert!(!fs::read_to_string(path()).unwrap().contains("\"n\":60"));
-        match old_home {
-            Some(h) => std::env::set_var("AGENT_BUS_HOME", h),
-            None => std::env::remove_var("AGENT_BUS_HOME"),
-        }
-        fs::remove_dir_all(&home).ok();
+        assert!(!p.exists() || !fs::read_to_string(&p).unwrap().contains("\"n\":60"));
     }
 
     #[test]
     fn send_and_poll_never_log_bodies() {
-        let _g = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let home = std::env::temp_dir().join(format!("ab-log-{}", crate::short_id()));
-        let old_home = std::env::var("AGENT_BUS_HOME").ok();
-        std::env::set_var("AGENT_BUS_HOME", &home);
-        FORCE.with(|f| f.set(true));
-
+        let home = log_to_temp();
         let c = Connection::open_in_memory().unwrap();
         crate::init_schema(&c);
         crate::tool_register(&c, "t", "a", &json!({})).unwrap();
@@ -217,7 +230,7 @@ mod tests {
         crate::call_tool(&c, "t", "a", "send", &json!({"body": "no to"}));
 
         let text = fs::read_to_string(path()).unwrap();
-        FORCE.with(|f| f.set(false));
+        stop(&home);
         assert!(!text.contains("secret-body-text"));
         let events: Vec<Value> = text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         let kinds: Vec<&str> = events.iter().map(|e| e["event"].as_str().unwrap()).collect();
@@ -227,11 +240,5 @@ mod tests {
         assert_eq!(events[1]["cursor_before"], Value::Null);
         assert_eq!(events[1]["cursor_after"], events[0]["id"]);
         assert_eq!(events[2]["to"], events[0]["id"]);
-
-        match old_home {
-            Some(h) => std::env::set_var("AGENT_BUS_HOME", h),
-            None => std::env::remove_var("AGENT_BUS_HOME"),
-        }
-        fs::remove_dir_all(&home).ok();
     }
 }

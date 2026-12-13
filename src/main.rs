@@ -2940,23 +2940,118 @@ If the agent-bus tools are missing, run /mcp.
 // valueless flags must not swallow the next token, or `--unread foo` eats `foo`
 const BOOL_FLAGS: &[&str] = &["json", "help", "h", "unread", "no-interactive", "force", "fix", "quiet", "repair", "once", "all", "guests", "ephemeral"];
 
+#[cfg(test)]
 fn parse_args(args: &[String]) -> (HashMap<String, String>, Vec<String>) {
+    let (m, pos, _) = parse_args_checked(args);
+    (m, pos)
+}
+
+#[derive(Debug, PartialEq)]
+enum ArgErr { Repeated(String), MissingValue(String), BoolWithValue(String) }
+
+// a flag that takes a value always eats the next token, even one starting with
+// `--`, so `send --body "--x"` sends "--x" instead of body="true". `--flag=value`
+// works too. problems are collected, not fatal here: main reports them after
+// guard() so an unknown flag still gets the unknown-flag message first
+fn parse_args_checked(args: &[String]) -> (HashMap<String, String>, Vec<String>, Vec<ArgErr>) {
     let mut m = HashMap::new();
     let mut pos = Vec::new();
+    let mut errs = Vec::new();
     let mut i = 0;
     while i < args.len() {
-        if let Some(key) = args[i].strip_prefix("--") {
-            let takes_value = !BOOL_FLAGS.contains(&key)
-                && i + 1 < args.len()
-                && !args[i + 1].starts_with("--");
-            let val = if takes_value { i += 1; args[i].clone() } else { "true".into() };
-            m.insert(key.to_string(), val);
+        if let Some(raw) = args[i].strip_prefix("--") {
+            let (key, inline) = match raw.split_once('=') {
+                Some((k, v)) => (k, Some(v.to_string())),
+                None => (raw, None),
+            };
+            let val = if BOOL_FLAGS.contains(&key) {
+                if inline.is_some() { errs.push(ArgErr::BoolWithValue(key.into())); }
+                "true".to_string()
+            } else if let Some(v) = inline {
+                v
+            } else if i + 1 < args.len() {
+                i += 1;
+                args[i].clone()
+            } else {
+                errs.push(ArgErr::MissingValue(key.into()));
+                "true".to_string()
+            };
+            if m.insert(key.to_string(), val).is_some() {
+                errs.push(ArgErr::Repeated(key.into()));
+            }
         } else {
             pos.push(args[i].clone());
         }
         i += 1;
     }
-    (m, pos)
+    (m, pos, errs)
+}
+
+fn report_arg_errors(cmd: &str, errs: &[ArgErr]) {
+    let Some(e) = errs.first() else { return };
+    match e {
+        ArgErr::Repeated(k) => {
+            eprintln!("error: flag `--{}` given more than once for `agent-bus {}`", k, cmd);
+            eprintln!("       pass it once; repeated flags are not merged");
+        }
+        ArgErr::MissingValue(k) => {
+            eprintln!("error: flag `--{}` for `agent-bus {}` needs a value", k, cmd);
+            eprintln!("       try `agent-bus {} --help`", cmd);
+        }
+        ArgErr::BoolWithValue(k) => {
+            eprintln!("error: flag `--{}` for `agent-bus {}` takes no value", k, cmd);
+            eprintln!("       pass `--{}` alone", k);
+        }
+    }
+    std::process::exit(2);
+}
+
+#[cfg(test)]
+mod arg_tests {
+    use super::*;
+
+    fn parse(s: &[&str]) -> (HashMap<String, String>, Vec<String>, Vec<ArgErr>) {
+        parse_args_checked(&s.iter().map(|x| x.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn value_flags_take_a_dash_dash_value() {
+        let (f, p, e) = parse(&["--to", "b", "--body", "--x"]);
+        assert_eq!(f["body"], "--x");
+        assert_eq!(f["to"], "b");
+        assert!(p.is_empty() && e.is_empty());
+        let (f, _, e) = parse(&["--body=--x", "--to=a=b"]);
+        assert_eq!(f["body"], "--x");
+        assert_eq!(f["to"], "a=b");
+        assert!(e.is_empty());
+    }
+
+    #[test]
+    fn repeated_flag_is_an_error() {
+        let (f, _, e) = parse(&["--body", "a", "--body", "b"]);
+        assert_eq!(e, vec![ArgErr::Repeated("body".into())]);
+        assert_eq!(f["body"], "b");
+        let (_, _, e) = parse(&["--json", "--json"]);
+        assert_eq!(e, vec![ArgErr::Repeated("json".into())]);
+    }
+
+    #[test]
+    fn bool_flags_do_not_eat_the_next_token() {
+        let (f, p, e) = parse(&["--unread", "extra", "--force", "--team", "t"]);
+        assert_eq!(f["unread"], "true");
+        assert_eq!(f["force"], "true");
+        assert_eq!(f["team"], "t");
+        assert_eq!(p, vec!["extra".to_string()]);
+        assert!(e.is_empty());
+        let (_, _, e) = parse(&["--json=yes"]);
+        assert_eq!(e, vec![ArgErr::BoolWithValue("json".into())]);
+    }
+
+    #[test]
+    fn trailing_value_flag_needs_a_value() {
+        let (_, _, e) = parse(&["--to", "b", "--body"]);
+        assert_eq!(e, vec![ArgErr::MissingValue("body".into())]);
+    }
 }
 
 // reject typo'd flags and stray arguments rather than acting on a wrong target
@@ -3052,7 +3147,7 @@ fn main() {
 
     let argv: Vec<String> = std::env::args().collect();
     let cmd = argv.get(1).map(|s| s.as_str()).unwrap_or("");
-    let (flags, pos) = parse_args(&argv[2.min(argv.len())..]);
+    let (flags, pos, arg_errs) = parse_args_checked(&argv[2.min(argv.len())..]);
 
     // --help anywhere wins, before any command runs or any prompt opens
     if cmd == "help" && pos.first().is_some() {
@@ -3085,6 +3180,7 @@ fn main() {
     if !matches!(cmd, "" | "setup" | "version" | "--version" | "-V") {
         let (allowed, max_pos) = spec(cmd);
         guard(cmd, &flags, &pos, allowed, max_pos);
+        report_arg_errors(cmd, &arg_errs);
     }
 
     match cmd {
