@@ -179,22 +179,21 @@ fn pool_mail_wakes_the_waiter_within_a_second() {
 }
 
 #[test]
-fn startup_backlog_does_not_wake_but_stop_backlog_does() {
+fn startup_and_resume_backlog_wake_the_new_session() {
     let bus = setup();
-    let claude = fake_claude();
-    let pid = claude.id();
-    bus.send("left over");
-
-    let mut w = bus.wait(pid, "s1", "SessionStart", "startup");
-    { let r = settle(&mut w, 3); assert!(r.is_none(), "a new session drains its backlog itself: {:?}", r); }
-    kill(w);
-
-    let other = fake_claude();
-    let mut w = bus.wait(other.id(), "s2", "Stop", "");
-    let (code, _) = settle(&mut w, 4).expect("a Stop waiter rings for mail it was never woken for");
-    assert_eq!(code, 2);
-    kill(claude);
-    kill(other);
+    bus.send("left over while offline");
+    for (sid, source) in [("s1", "startup"), ("s2", "resume")] {
+        let claude = fake_claude();
+        let mut w = bus.wait(claude.id(), sid, "SessionStart", source);
+        let (code, err) = settle(&mut w, 4).expect("a new window rings for mail waiting since before it opened");
+        assert_eq!(code, 2, "{}", source);
+        assert!(err.contains("1 external"), "{}", err);
+        // the same Claude process does not ring twice for mail it was already woken for
+        let mut again = bus.wait(claude.id(), sid, "Stop", "");
+        { let r = settle(&mut again, 2); assert!(r.is_none(), "no second ring for the same mail: {:?}", r); }
+        kill(again);
+        kill(claude);
+    }
 }
 
 #[test]

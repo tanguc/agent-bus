@@ -67,11 +67,9 @@ fn save(path: &Path, st: &State) {
     }
 }
 
-// what the hook gets on stdin: session_id, hook_event_name, source (SessionStart)
+// what the hook gets on stdin that the waiter uses: session_id
 struct Input {
     sid: Option<String>,
-    event: String,
-    source: String,
 }
 
 fn read_input() -> Input {
@@ -80,11 +78,8 @@ fn read_input() -> Input {
         let _ = io::stdin().read_to_string(&mut raw);
     }
     let v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
-    let s = |k: &str| v[k].as_str().map(String::from).filter(|s| !s.is_empty());
     Input {
-        sid: s("session_id"),
-        event: s("hook_event_name").unwrap_or_default(),
-        source: s("source").unwrap_or_default(),
+        sid: v["session_id"].as_str().map(String::from).filter(|s| !s.is_empty()),
     }
 }
 
@@ -211,14 +206,8 @@ pub(crate) fn cli_wait(flags: &HashMap<String, String>) {
     }
     st.pid = me;
     let conn = open_db();
-    // a new or resumed session drains its backlog on its first turn (the protocol and
-    // the SessionStart doorbell --once line say so); waking an idle new window for it
-    // would start work nobody asked for. /clear and compaction keep ringing
-    let absorb = input.event == "SessionStart" && matches!(input.source.as_str(), "startup" | "resume");
-    if absorb {
-        let ext = external_mine(&team, &alias, &st.sids, me, prev);
-        st.seen = st.seen.max(scan(&conn, &team, &alias, &st.sids, ext).2);
-    }
+    // no startup absorb: a new or resumed window with a backlog rings at once, so mail
+    // sent while the agent was offline gets handled without the user typing first
     save(&path, &st);
 
     // files whose change wakes this waiter: a newer waiter's state file (renamed into

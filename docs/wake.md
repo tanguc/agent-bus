@@ -56,11 +56,11 @@ one under `SessionStart`, one under `Stop`. `agent-bus wake off` removes them, `
 
 `agent-bus wait`:
 
-- reads the hook JSON on stdin (`session_id`, `hook_event_name`, `source`) and keys its state on the Claude Code process (`CLAUDE_PID`), in `~/.agent-bus/wait/<pid>.json`: the newest waiter's pid, the newest message id it woke the session for, and the session ids this process has had. A new waiter writes its pid there; an older one sees the change at once and exits 0 without output.
+- reads `session_id` from the hook JSON on stdin and keys its state on the Claude Code process (`CLAUDE_PID`), in `~/.agent-bus/wait/<pid>.json`: the newest waiter's pid, the newest message id it woke the session for, and the session ids this process has had. A new waiter writes its pid there; an older one sees the change at once and exits 0 without output.
 - watches the pool mailbox of every remembered session id that joined the pool. After `/clear` the hook gets a new session id while the MCP server keeps its launch id, so both are kept.
 - watches the external mailbox when this session may read it: it is the master, or no master is set and nobody else holds the doorbell lock (`<alias>.watcher.pid`). A live Monitor doorbell keeps the lock; a dead holder or this session's previous waiter is taken over.
 - exits 2 with `BUS: new mail for acme/api (2 external, 1 in the pool). This is the agent-bus wake hook, not an error: call poll() and act on the messages.` on stderr as soon as there is unread mail newer than the last wake. Mail the model leaves unread does not wake it again; newer mail does.
-- on `SessionStart` with `startup` or `resume` it records the backlog as seen instead of ringing: a new window must not start working on its own before the user types. The session drains the backlog on its first turn, as the protocol says. `/clear` and `/compact` do ring.
+- rings on every `SessionStart` too (`startup`, `resume`, `/clear`, `/compact`) when unread mail is waiting, so a window opened after a peer wrote to it starts handling that mail without a prompt.
 - exits 0 when Claude Code is gone, and Claude Code itself sends SIGTERM to its hooks on exit.
 - sleeps until a file it cares about changes, see below.
 
