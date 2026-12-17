@@ -40,7 +40,7 @@ pub(crate) const MANUAL: &str = include_str!("../docs/release.md");
 
 // heartbeat every 60s; doctor prunes a row that missed this many ms of beats
 pub(crate) const BEAT_MS: i64 = 60_000;
-const ROW_TTL_MS: i64 = 15 * 60_000;
+pub(crate) const ROW_TTL_MS: i64 = 15 * 60_000;
 
 fn fail(code: &str, why: String, next: Vec<String>, section: &str) -> Value {
     json!({

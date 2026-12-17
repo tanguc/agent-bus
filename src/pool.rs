@@ -302,6 +302,48 @@ fn role_of(conn: &Connection, pool: &str, sid: Option<&str>) -> &'static str {
     }
 }
 
+// true while some agent-bus process of that Claude session still beats: a serve
+// heartbeats into procs every 60s, so a closed or crashed session drops out
+fn session_running(conn: &Connection, sid: &str) -> bool {
+    let mut stmt = match conn.prepare("SELECT pid, IFNULL(last_seen,0) FROM procs WHERE session_id=?1") {
+        Ok(s) => s,
+        Err(_) => return true,
+    };
+    let rows: Vec<(i64, i64)> = stmt
+        .query_map(params![sid], |r| Ok((r.get(0)?, r.get(1)?)))
+        .map(|it| it.flatten().collect())
+        .unwrap_or_default();
+    let now = now_ms();
+    rows.iter().any(|(pid, seen)| crate::release::pid_alive(*pid) && now - seen <= crate::release::ROW_TTL_MS)
+}
+
+// the master is set but its session is gone. the bus never moves the role on its own:
+// it tells the session to ask the user, who decides (docs/pools.md#master)
+fn master_down(conn: &Connection, team: &str, alias: &str) -> Option<Value> {
+    let pool = pool_key(team, alias);
+    let m = master_row(conn, &pool)?;
+    let sid = m.sid?;
+    if session_running(conn, &sid) {
+        return None;
+    }
+    let repo = repo_id(team, alias);
+    let name = name_of(conn, &pool, &sid);
+    let seen = member(conn, &pool, &sid).map(|x| x.last_seen).unwrap_or(m.since);
+    Some(json!({
+        "master": name,
+        "last_seen": seen,
+        "why": format!(
+            "{} is the master of {} but its session is not running (last seen {}); external mail waits until a master polls",
+            name, repo, ago(seen)
+        ),
+        "next": [
+            format!("ask the user whether this session should become master of {}", repo),
+            "on a yes, call pool_role(action: \"take\"); otherwise carry on as a worker and do not ask again this session",
+        ],
+        "read": "agent-bus help pools#master",
+    }))
+}
+
 fn set_master(
     conn: &Connection,
     pool: &str,
@@ -731,9 +773,10 @@ fn role_guide(conn: &Connection, team: &str, alias: &str, sid: &str, role: &str)
         _ => (
             vec![pool_bell, ext_bell],
             vec![
-                format!("no master is set for {}: external mail goes to whichever session polls first", repo),
+                format!("no master is set for {}, and none is needed: this session receives the repo's external mail through poll()", repo),
+                "unassigned is the normal role; do not tell the user you are not master, and do not ask to become one".into(),
                 "arm the pool doorbell; arm the external one only if no other session here has it".into(),
-                "if several sessions run here, ask the user which one should be master (pool_role take)".into(),
+                "a master only matters when the user wants one session here to own external mail; they pick it (pool_role take)".into(),
             ],
         ),
     }
@@ -777,9 +820,13 @@ pub(crate) fn tool_pool_join(conn: &Connection, team: &str, alias: &str, args: &
     touch(conn, &pool, &sid, role);
     write_pool_flag(conn, &pool, &sid);
 
-    let (doorbells, how) = role_guide(conn, team, alias, &sid, role);
+    let (doorbells, mut how) = role_guide(conn, team, alias, &sid, role);
     let master = master_sid(conn, &pool).map(|s| name_of(conn, &pool, &s));
-    Ok(json!({
+    let down = if role == "worker" { master_down(conn, team, alias) } else { None };
+    if down.is_some() {
+        how.push("the master's session is not running: see master_down and ask the user before taking the role".into());
+    }
+    let mut out = json!({
         "ok": true,
         "pool": repo_id(team, alias),
         "you": format!("{}~{}", repo_id(team, alias), name),
@@ -792,7 +839,11 @@ pub(crate) fn tool_pool_join(conn: &Connection, team: &str, alias: &str, args: &
         "doorbells": doorbells,
         "how": how,
         "read": "agent-bus help pools",
-    }))
+    });
+    if let Some(d) = down {
+        out["master_down"] = d;
+    }
+    Ok(out)
 }
 
 pub(crate) fn tool_pool(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Value> {
@@ -805,7 +856,8 @@ pub(crate) fn tool_pool(conn: &Connection, team: &str, alias: &str) -> rusqlite:
     let m = master_row(conn, &pool);
     let master = m.as_ref().and_then(|m| {
         m.sid.as_ref().map(|s| {
-            json!({"name": name_of(conn, &pool, s), "epoch": m.epoch, "since": m.since, "via": m.via})
+            json!({"name": name_of(conn, &pool, s), "epoch": m.epoch, "since": m.since, "via": m.via,
+                   "running": session_running(conn, s)})
         })
     });
     let me = sid.as_deref().and_then(|s| member(conn, &pool, s));
@@ -982,6 +1034,9 @@ pub(crate) fn poll(conn: &Connection, team: &str, alias: &str) -> rusqlite::Resu
         let n = unread_count(conn, team, alias);
         if n > 0 {
             out["external_withheld"] = json!(n);
+            if let Some(d) = master_down(conn, team, alias) {
+                out["master_down"] = d;
+            }
         }
     } else {
         let ext = tool_poll(conn, team, alias)?;
@@ -1425,6 +1480,62 @@ mod tests {
         let r = tool_pool_role(&c, "repo", "app", &json!({"action": "release"})).unwrap();
         assert_eq!(r["role"], "unassigned");
         assert!(read_marker("repo", "app").is_none());
+    }
+
+    fn beat(c: &Connection, pid: i64, sid: &str, seen: i64) {
+        c.execute(
+            "INSERT OR REPLACE INTO procs(pid, kind, identity, session_id, started_at, last_seen) VALUES(?1, 'serve', 'repo/app', ?2, ?3, ?3)",
+            params![pid, sid, seen],
+        ).unwrap();
+    }
+
+    #[test]
+    fn dead_master_is_reported_to_workers() {
+        let _g = crate::ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let c = db();
+        join(&c, "m1", "lead");
+        as_sid(Some("m1"));
+        tool_pool_role(&c, "repo", "app", &json!({"action": "take"})).unwrap();
+
+        // the master's session beats from a live process: nothing to report
+        let me = std::process::id() as i64;
+        beat(&c, me, "m1", now_ms());
+        let w = join(&c, "w1", "api");
+        assert_eq!(w["role"], "worker");
+        assert!(w.get("master_down").is_none(), "{}", w);
+        tool_send(&c, "infra", "home", &json!({"to": "repo/app", "body": "ext"})).unwrap();
+        as_sid(Some("w1"));
+        assert!(poll(&c, "repo", "app").unwrap().get("master_down").is_none());
+        as_sid(Some("m1"));
+        assert_eq!(tool_pool(&c, "repo", "app").unwrap()["master"]["running"], true);
+
+        // a stale heartbeat counts as stopped, even with a live pid
+        beat(&c, me, "m1", now_ms() - crate::release::ROW_TTL_MS - 1);
+        let w = join(&c, "w1", "api");
+        assert_eq!(w["master_down"]["master"], "lead");
+        assert!(w["how"].as_array().unwrap().iter().any(|x| x.as_str().unwrap().contains("master_down")));
+
+        // no process row at all (session closed): the worker's poll says so while mail waits
+        c.execute("DELETE FROM procs", []).unwrap();
+        tool_send(&c, "infra", "home", &json!({"to": "repo/app", "body": "ext2"})).unwrap();
+        as_sid(Some("w1"));
+        let p = poll(&c, "repo", "app").unwrap();
+        assert_eq!(p["external_withheld"], 2);
+        assert_eq!(p["master_down"]["master"], "lead");
+        assert!(p["master_down"]["next"][1].as_str().unwrap().contains("pool_role"));
+        assert_eq!(tool_pool(&c, "repo", "app").unwrap()["master"]["running"], false);
+
+        // the role does not move on its own
+        assert_eq!(master_sid(&c, &pool_key("repo", "app")).as_deref(), Some("m1"));
+    }
+
+    #[test]
+    fn unassigned_join_says_mail_arrives() {
+        let c = db();
+        let a = join(&c, "aaaa1111-x", "solo");
+        assert_eq!(a["role"], "unassigned");
+        assert!(a.get("master_down").is_none());
+        assert!(a["how"][0].as_str().unwrap().contains("receives the repo's external mail"), "{}", a["how"]);
     }
 
     #[test]

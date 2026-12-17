@@ -17,7 +17,7 @@ Each session in the pool has one of three roles:
 | worker | never sees it | reads and posts |
 | unassigned | anyone may read it (no master set) | reads and posts |
 
-There is at most one master per repo. As long as nobody is master, the repo works exactly as it did before pools existed.
+There is at most one master per repo. As long as nobody is master, the repo works exactly as it did before pools existed: unassigned is the normal role, and every session gets the external mail by polling. Set a master only when you want one session to own the outside world while others work.
 
 ## join
 
@@ -59,6 +59,14 @@ What happens on a change:
 Every change bumps an epoch number, which shows up in the `pool` output and the `ROLE:` messages.
 
 When the master session is closed, external mail waits. Nothing is lost: the next master gets all of it on its first `poll`.
+
+The bus notices when that happens. A master counts as running while one of its session's agent-bus processes still sends its heartbeat (every 60 seconds; a row older than 15 minutes, or whose pid is gone, counts as stopped). When it is not running:
+
+- `pool_join` of a worker carries `master_down` (who, last seen, why, next), plus a line in `how`
+- `poll` of a worker carries `master_down` whenever external mail is withheld
+- `pool` shows the master with `running: false` (`! session not running` in the CLI)
+
+`master_down.next` tells the session to ask the user whether it should take master. The bus still never moves the role by itself: `pool_role(take)` runs only on the user's yes.
 
 A session that is not master cannot read external mail, even if it was master yesterday and gets resumed today. Its `poll` returns only pool messages plus `external_withheld`, the number of external messages waiting for the master.
 
@@ -140,6 +148,6 @@ Why pools work the way they do, for anyone changing the code.
 - **Member key and name.** The key is the session id, stable across `--resume`; `--fork-session` is a new member. The display name is the last `custom-title` entry Claude Code wrote to the session transcript, normalized to lowercase `[a-z0-9-]`, 32 characters at most. That transcript format is internal to Claude Code, so a read failure falls back to the short id instead of failing the join. The title is re-read on every MCP start.
 - **Each member has its own cursor and doorbell lock.** That is what stops the mail and watcher stealing.
 - **The master record is the fence.** It stores the member, session id, epoch, time, how it changed and the note. External `poll` and `send` check the caller against it, so a stale master (an old session resumed the next day) is refused instead of reading mail it no longer owns.
-- **No automatic failover.** If the master is gone, external mail waits and the cursor doesn't move. The next master gets the backlog. Picking a master is the user's call, so the tools only change it when asked.
+- **No automatic failover.** If the master is gone, external mail waits and the cursor doesn't move. The next master gets the backlog. Picking a master is the user's call, so the tools only change it when asked. A dead master is only reported (`master_down`, from the `procs` heartbeat rows keyed by session id) so the session can ask.
 - **Old agent-bus versions must keep working.** Other repos run older binaries until their sessions restart. Anything an outside agent has to send is a plain `team/alias` address that an old `resolve_to` delivers, which is why tickets are `team/alias~t-<id>`. Rules such as one reply per ticket are enforced on the reading side (`sweep_tickets`), never only at send time.
 - **Errors carry their own way out.** Every refusal has `why`, `next` and `read`. `read` points at a section of this manual, which ships inside the binary (`agent-bus help pools`), so the pointer always matches the running version and works offline.

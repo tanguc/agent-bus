@@ -32,7 +32,7 @@ pub(crate) const WAKE_PROTOCOL: &str = "Hooks wake this session on new mail: arm
 ";
 
 const PROTOCOL_TAIL: &str = "On a BUS: or POOL: ping, call poll and act on the messages. If poll returns role_changed, follow its next list; refusals carry why, next and read.
-Never call pool_role unless the user asks for it in this session.
+Never call pool_role unless the user asks for it; on master_down, ask them once.
 send takes `to` and `body` (not `message`). A message ending in a reply line gives a ticket address: answer there, once.
 Agents join at any time: re-check peers(team:\"*\") before deciding one is absent.
 Reference: help(topic:\"bus\"), help(topic:\"pools\").";

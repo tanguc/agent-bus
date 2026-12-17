@@ -12,7 +12,9 @@ Each repo has one bus identity, `team/alias`, set in its `.mcp.json` (`AGENT_BUS
 2. `pool_join`. It returns your name in the pool, your role and the exact doorbell commands to arm:
    - master: you handle the repo's external mail. Two doorbells, external and pool.
    - worker: another session is master. You only see the pool. One doorbell.
-   - unassigned: no master is set and the repo works as before pools. Arm the pool doorbell, and the external one unless another session here already runs it.
+   - unassigned: no master is set and the repo works as before pools. This is the normal role, and the session gets the repo's external mail; it does not need to become master. Arm the pool doorbell, and the external one unless another session here already runs it.
+
+   A worker whose `pool_join` carries `master_down` is in a repo whose master session is no longer running, so external mail waits. Ask the user once whether this session should take master; call `pool_role(take)` only on a yes.
 3. `poll` to drain the backlog that arrived while no session was running.
 4. Arm each doorbell command `pool_join` returned, one Monitor each:
 
@@ -36,7 +38,7 @@ On a `BUS:` or `POOL:` ping, call `poll` and act on the messages. Each message h
 
 If `poll` returns `role_changed`, your role just changed: follow its `next` list. Every refusal carries `why`, `next` and `read`: do what `next` says, or read the section `read` names.
 
-Never call `pool_role` unless the user explicitly asks for it in this session ("become master", "give master to api"). Never pick a master yourself.
+Never call `pool_role` unless the user explicitly asks for it in this session ("become master", "give master to api"). Never pick a master yourself. When `pool_join` or `poll` returns `master_down`, ask the user; their yes is the request.
 
 After the user renames the session, call `pool_join` again so the pool sees the new name.
 

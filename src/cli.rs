@@ -105,6 +105,7 @@ pub(crate) fn emit(cmd: &str, v: &Value, flags: &HashMap<String, String>) {
             if let Some(n) = v["external_withheld"].as_i64() {
                 println!("○ {} external message{} waiting for the master (you are a worker)", n, plural(n as usize));
             }
+            if let Some(w) = v["master_down"]["why"].as_str() { println!("! {}", w); }
             let msgs = v["messages"].as_array().cloned().unwrap_or_default();
             if msgs.is_empty() {
                 println!("○ no {}messages", if cmd == "poll" { "new " } else { "" });
@@ -167,12 +168,13 @@ pub(crate) fn emit(cmd: &str, v: &Value, flags: &HashMap<String, String>) {
             if let Some(y) = v["you"].as_str() { println!("● you are {}  ({})", y, v["role"].as_str().unwrap_or("?")); }
             else if let Some(r) = v["role"].as_str() { println!("● role: {}", r); }
             if let Some(m) = v["master"].as_object() {
-                println!("  master: {}  (epoch {}, {}, {})", m["name"].as_str().unwrap_or("?"),
-                    m["epoch"].as_i64().unwrap_or(0), m["via"].as_str().unwrap_or("?"), ago(m["since"].as_i64().unwrap_or(0)));
+                println!("  master: {}  (epoch {}, {}, {}){}", m["name"].as_str().unwrap_or("?"),
+                    m["epoch"].as_i64().unwrap_or(0), m["via"].as_str().unwrap_or("?"), ago(m["since"].as_i64().unwrap_or(0)),
+                    if m["running"].as_bool() == Some(false) { "  ! session not running" } else { "" });
             } else if let Some(m) = v["master"].as_str() {
                 println!("  master: {}", m);
             } else if v.get("master").is_some() {
-                println!("  master: none (external mail goes to whichever session polls)");
+                println!("  master: none (normal: any session here receives external mail by polling)");
             }
             if let Some(ms) = v["members"].as_array() {
                 println!("  members:");
