@@ -759,7 +759,8 @@ pub(crate) fn spec(cmd: &str) -> (&'static [&'static str], usize) {
 pub(crate) fn usage() -> &'static str {
     "agent-bus <command>\n\
      \n\
-     setup / (no args)             interactive first-time setup\n\
+     (no args)                     show this folder's identity; wizard if it has none\n\
+     setup                         interactive setup wizard (overwrites an existing identity)\n\
      serve                         MCP stdio server\n\
      install [--tool --team --alias --repo [--card ..]]\n\
      send --to X --body Y [--type task] [--state s] [--task-id id] [--team t] [--as a]\n\

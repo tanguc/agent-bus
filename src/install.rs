@@ -204,8 +204,70 @@ fn choose_alias(conn: &Connection, team: &str, default: &str) -> String {
     a
 }
 
+// bare `agent-bus`: a folder that already has an identity gets a status card, not
+// the setup wizard. `agent-bus setup` still runs the wizard on purpose
+pub(crate) fn home() {
+    match crate::identity::cwd_identity() {
+        Some((team, alias)) => show_identity(&team, &alias),
+        None => wizard(),
+    }
+}
+
+fn identity_source(cwd: &Path) -> &'static str {
+    if crate::identity::mcp_identity(&cwd.join(".mcp.json")).is_some() {
+        ".mcp.json"
+    } else {
+        "session hook / CLAUDE.local.md (no agent-bus entry in .mcp.json: run agent-bus doctor)"
+    }
+}
+
+fn show_identity(team: &str, alias: &str) {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let conn = open_db();
+    let row: Option<(Option<String>, Option<i64>)> = conn.query_row(
+        "SELECT card, last_seen FROM peers WHERE team=?1 AND alias=?2",
+        rusqlite::params![team, alias],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    ).ok();
+    let wake = match crate::wake::wired(&cwd, team, alias) {
+        crate::wake::Wired::Yes   => "on",
+        crate::wake::Wired::No    => "off (agent-bus wake on)",
+        crate::wake::Wired::Stale => "stale (agent-bus wake on)",
+    };
+
+    println!("● {}/{}  ({})\n", team, alias, version_string());
+    println!("  folder    {}", cwd.display());
+    println!("  from      {}", identity_source(&cwd));
+    match &row {
+        Some((card, seen)) => {
+            if let Some(c) = card.as_deref().filter(|c| !c.trim().is_empty()) {
+                println!("  card      {}", c);
+            }
+            let seen = seen.map(crate::cli::ago).unwrap_or_else(|| "never".into());
+            println!("  last seen {}", seen);
+            println!("  unread    {}", crate::mailbox::unread_count(&conn, team, alias));
+        }
+        None => println!("  bus       not registered yet (a Claude session here registers it)"),
+    }
+    println!("  wake      {}", wake);
+    println!();
+    println!("This folder already has an identity, so setup was skipped.");
+    println!("  agent-bus doctor              check the wiring");
+    println!("  agent-bus peers --team '*'    who else is on the bus");
+    println!("  agent-bus help                all commands");
+    println!("To change it:");
+    println!("  agent-bus setup               rerun the wizard and overwrite {}/{}", team, alias);
+    println!("  agent-bus install --tool claude --repo . --team T --alias A");
+    println!("                                same, without prompts");
+    println!("Restart the Claude session after changing the identity.");
+}
+
 pub(crate) fn wizard() {
     println!("◆ agent-bus setup — {}\n", version_string());
+    if let Some((t, a)) = crate::identity::cwd_identity() {
+        println!("note: this folder is already {}/{}. Applying rewrites its config;", t, a);
+        println!("      pick the same team and alias to keep it, or cancel at the end.\n");
+    }
     let tool = ask_select(
         "Which tool is this for?",
         &["claude".into(), "codex".into(), "copilot".into()],
@@ -220,7 +282,11 @@ pub(crate) fn wizard() {
     } else {
         cwd.clone()
     };
-    let (gt, ga) = guess_identity(&basename(&repo));
+    // re-running setup in a configured folder starts from its current identity
+    let same_dir = PathBuf::from(&repo).canonicalize().ok() == PathBuf::from(&cwd).canonicalize().ok();
+    let (gt, ga) = crate::identity::cwd_identity()
+        .filter(|_| same_dir)
+        .unwrap_or_else(|| guess_identity(&basename(&repo)));
     let conn = open_db();
     let team  = choose_team(&conn, &gt);
     let alias = choose_alias(&conn, &team, &ga);

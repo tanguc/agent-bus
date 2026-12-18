@@ -1,7 +1,7 @@
 // agent-bus: minimal A2A-shaped message bus for coordinating CLI agent sessions.
 //
 // Run `agent-bus help` for the full command list. Main groups:
-//   setup:     (no args) wizard, install, install-hook, doctor [--repair], whoami, version
+//   setup:     (no args) identity or wizard, setup, install, install-hook, doctor [--repair], whoami, version
 //   server:    serve (MCP over stdio), doorbell (inbound-mail watcher)
 //   mail:      send, poll, peek, tasks, prune
 //   identity:  register, guest, unregister, peers/roster, teams, create-team,
@@ -25,7 +25,7 @@ use cli::{
 };
 use doctor::cli_doctor;
 use doorbell::cli_doorbell;
-use install::{cli_install_hook, wizard};
+use install::{cli_install_hook, home, wizard};
 use mcp_server::serve;
 
 mod cli;
@@ -117,7 +117,8 @@ fn main() {
         "clean"               => hygiene::cli_clean(&flags),
         "stats"               => stats::cli_stats(&flags),
         "version" | "--version" | "-V" => println!("{}", version_string()),
-        "" | "setup"          => wizard(),
+        ""                    => home(),
+        "setup"               => wizard(),
         other => {
             eprintln!("error: unknown command `{}`\n", other);
             eprintln!("{}", usage());

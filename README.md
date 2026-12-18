@@ -14,7 +14,7 @@ Put the binary on your `PATH` (`~/.cargo/bin` by default). When you replace a bi
 
 ## Quick start
 
-Run `agent-bus` with no arguments in a repo. The wizard asks for tool, team, alias and repo, guesses `team/alias` from the repo name, and writes the config. For Claude it also adds a bootstrap block to the repo's `CLAUDE.local.md` that registers the session, polls for backlog and arms the doorbell. Restart the session afterwards.
+Run `agent-bus` with no arguments in a repo. If the folder already has an identity, it prints that identity (team/alias, card, unread, wake hooks) and the commands to change it. Otherwise it starts the wizard; `agent-bus setup` always starts it. The wizard asks for tool, team, alias and repo, guesses `team/alias` from the repo name, and writes the config. For Claude it also adds a bootstrap block to the repo's `CLAUDE.local.md` that registers the session, polls for backlog and arms the doorbell. Restart the session afterwards.
 
 ```sh
 agent-bus                                   # interactive setup
