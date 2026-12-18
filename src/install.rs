@@ -444,29 +444,16 @@ pub(crate) fn add_git_excludes(target: &Path) {
 
     let existing = fs::read_to_string(&excl).unwrap_or_default();
 
-    // older versions excluded CLAUDE.md; it is the user's file now, so drop that
-    // line if we are the ones who added it (i.e. it sits below our marker)
-    let legacy = format!("/{}CLAUDE.md", pfx);
-    let mut past_mark = false;
-    let mut pruned_any = false;
-    let pruned: String = existing
-        .lines()
-        .filter(|l| {
-            if l.trim() == EXCLUDE_MARK { past_mark = true; return true; }
-            if past_mark && l.trim() == legacy { pruned_any = true; return false; }
-            true
-        })
-        .map(|l| format!("{}\n", l))
-        .collect();
-
+    // only ever add lines: an exclude may hide a private file (older versions also
+    // excluded CLAUDE.md), and dropping it would expose that file to `git add`
     let missing: Vec<&String> = entries
         .iter()
-        .filter(|e| !pruned.lines().any(|l| l.trim() == e.as_str()))
+        .filter(|e| !existing.lines().any(|l| l.trim() == e.as_str()))
         .collect();
-    if missing.is_empty() && !pruned_any { return; }
+    if missing.is_empty() { return; }
 
     if let Some(parent) = excl.parent() { let _ = fs::create_dir_all(parent); }
-    let mut out = pruned;
+    let mut out = existing;
     if !out.is_empty() && !out.ends_with('\n') { out.push('\n'); }
     if !out.contains(EXCLUDE_MARK) { out.push_str(&format!("\n{}\n", EXCLUDE_MARK)); }
     for e in &missing { out.push_str(e); out.push('\n'); }
@@ -475,7 +462,6 @@ pub(crate) fn add_git_excludes(target: &Path) {
         Ok(()) => {
             // stderr: doctor --repair --json must keep stdout pure json
             eprintln!("excluded agent config via {}", excl.display());
-            if pruned_any { eprintln!("      dropped the stale {} exclude — that file is yours", legacy); }
         }
         Err(e) => eprintln!("warning: could not write {}: {}", excl.display(), e),
     }
@@ -885,6 +871,25 @@ mod tests {
         assert!(!first.contains("while true; do stat"));
         assert!(!refresh_bootstrap(&dir, "astrub", "client").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn add_git_excludes_only_adds_lines() {
+        let dir = std::env::temp_dir().join(format!("ab-excl-{}", short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(std::process::Command::new("git").arg("-C").arg(&dir).args(["init", "-q"]).status().unwrap().success());
+        let dir = dir.canonicalize().unwrap();
+        let excl = dir.join(".git/info/exclude");
+        // an older install put /CLAUDE.md under our marker; it may hide a private file
+        std::fs::write(&excl, format!("# mine\n\n{}\n/.mcp.json\n/CLAUDE.md\n", EXCLUDE_MARK)).unwrap();
+        add_git_excludes(&dir);
+        let out = std::fs::read_to_string(&excl).unwrap();
+        assert!(out.lines().any(|l| l == "/CLAUDE.md"), "kept the old exclude: {}", out);
+        assert!(out.lines().any(|l| l == "/.agent-bus"));
+        assert_eq!(out.matches(EXCLUDE_MARK).count(), 1);
+        add_git_excludes(&dir);
+        assert_eq!(std::fs::read_to_string(&excl).unwrap(), out); // idempotent
         std::fs::remove_dir_all(&dir).ok();
     }
 
