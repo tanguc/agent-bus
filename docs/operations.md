@@ -50,7 +50,7 @@ An identity lives in three places, and a half-migrated repo gets a doorbell that
 2. The SessionStart hook in `.claude/settings.local.json`: its `--team` and `--as` flags.
 3. The doorbell command in the `CLAUDE.local.md` block.
 
-Easiest path is to edit `.mcp.json` and run `agent-bus doctor --repair`, which rewrites the other two from it. Then restart the session. Don't use `agent-bus install` to migrate: it overwrites the registered capability card. To find half-migrated repos, compare the three values across every repo found with the `find` above.
+Run `agent-bus doctor --team <team> --as <alias> --repair` in the repo. It rewrites `.mcp.json`, both hooks (session and wake) and the `CLAUDE.local.md` block to the new identity. Then restart the session so it registers the new name. Don't edit `.mcp.json` and run a bare `doctor --repair`: repair takes the identity from the hook and the block before `.mcp.json`, so it puts the old name back. The old identity keeps its history; `agent-bus unregister team/old` drops it. Don't use `agent-bus install` to migrate: it overwrites the registered capability card. To find half-migrated repos, compare the three values across every repo found with the `find` above.
 
 If a repo config points at a team that was deleted, the next MCP start recreates the team. `doctor` warns about this.
 

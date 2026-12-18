@@ -255,18 +255,21 @@ fn show_identity(team: &str, alias: &str) {
     println!("  agent-bus doctor              check the wiring");
     println!("  agent-bus peers --team '*'    who else is on the bus");
     println!("  agent-bus help                all commands");
-    println!("To change it:");
-    println!("  agent-bus setup               rerun the wizard and overwrite {}/{}", team, alias);
-    println!("  agent-bus install --tool claude --repo . --team T --alias A");
-    println!("                                same, without prompts");
-    println!("Restart the Claude session after changing the identity.");
+    println!("To rename it:");
+    println!("  agent-bus doctor --team T --as A --repair");
+    println!("      rewrites .mcp.json, the session and wake hooks and the instruction block,");
+    println!("      then restart the agent session here so it registers the new name.");
+    println!("      {}/{} keeps its history; `agent-bus unregister {}/{}` drops it.", team, alias, team, alias);
+    println!("To start over:");
+    println!("  agent-bus setup               rerun the wizard (replaces the capability card)");
 }
 
 pub(crate) fn wizard() {
     println!("◆ agent-bus setup — {}\n", version_string());
     if let Some((t, a)) = crate::identity::cwd_identity() {
-        println!("note: this folder is already {}/{}. Applying rewrites its config;", t, a);
-        println!("      pick the same team and alias to keep it, or cancel at the end.\n");
+        println!("note: this folder is already {}/{}. Applying rewrites its config and", t, a);
+        println!("      replaces its capability card. To only rename it, cancel and run");
+        println!("      `agent-bus doctor --team T --as A --repair` instead.\n");
     }
     let tool = ask_select(
         "Which tool is this for?",
