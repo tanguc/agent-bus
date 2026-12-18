@@ -3,7 +3,7 @@
 use serde_json::{Value, json};
 use rusqlite::{Connection, params};
 use std::collections::HashMap;
-use crate::identity::{GUEST_TEAM, discover_identity, is_agentbus_repo, mcp_identity, peer_exists, team_row_exists};
+use crate::identity::{AGENT_FILE, GUEST_TEAM, discover_identity, file_identity, write_agent_file, is_agentbus_repo, mcp_identity, peer_exists, team_row_exists};
 use crate::db::{db_path, now_ms, open_db};
 use std::fs;
 use crate::{hygiene, release, wake};
@@ -62,8 +62,35 @@ pub(crate) fn cli_doctor(flags: &HashMap<String, String>) {
     // expected identity: explicit flags win, then durable per-repo evidence. A local
     // MCP identity can rebuild missing hooks and bootstrap files when no other copy remains.
     let expected = flags.get("team").cloned().zip(flags.get("as").cloned())
+        .or_else(|| file_identity(&cwd))
         .or_else(|| discover_identity(&cwd))
         .or_else(|| mcp_identity(&mcp));
+    // .agent-bus is the source of truth; every copy below is repaired from it
+    if let Some((et, ea)) = expected.as_ref() {
+        let have = file_identity(&cwd);
+        if have.as_ref().map(|(t, a)| t == et && a == ea).unwrap_or(false) {
+            checks.push(json!({"check":"agent_file","status":"ok","note":format!("{}/{}", et, ea)}));
+        } else if flags.contains_key("repair") {
+            match write_agent_file(&cwd, et, ea, None) {
+                Ok(_) => {
+                    if let Ok(canon) = cwd.canonicalize() { add_git_excludes(&canon); }
+                    checks.push(json!({"check":"agent_file","status":"warn",
+                        "note":format!("wrote {} -> {}/{}", AGENT_FILE, et, ea)}));
+                }
+                Err(e) => {
+                    all_ok = false;
+                    checks.push(json!({"check":"agent_file","status":"fail",
+                        "note":format!("could not write {}: {}", AGENT_FILE, e)}));
+                }
+            }
+        } else {
+            let note = match have {
+                Some((t, a)) => format!("{} says {}/{} but should be {}/{}: run 'agent-bus doctor --team {} --as {} --repair'", AGENT_FILE, t, a, et, ea, et, ea),
+                None => format!("no {} yet (it holds this folder's identity): run 'agent-bus doctor --repair'", AGENT_FILE),
+            };
+            checks.push(json!({"check":"agent_file","status":"warn","note":note}));
+        }
+    }
     if let Some((et, ea)) = expected.as_ref() {
         let actual = mcp_identity(&mcp);
         let matches = actual.as_ref().map(|(t, a)| t == et && a == ea).unwrap_or(false);
@@ -158,7 +185,7 @@ pub(crate) fn cli_doctor(flags: &HashMap<String, String>) {
 
     // 4b. agent-bus artifacts must stay local — never pushed to a remote
     let mut leaks: Vec<String> = vec![];
-    for art in ["CLAUDE.local.md", ".mcp.json"] {
+    for art in ["CLAUDE.local.md", ".mcp.json", AGENT_FILE] {
         if !cwd.join(art).exists() { continue; }
         if is_git_tracked(&cwd, art) {
             leaks.push(format!("{} is tracked by git (will be pushed) — should be local-only", art));

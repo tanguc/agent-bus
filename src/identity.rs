@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 use std::collections::HashMap;
 use crate::mailbox::unread_count;
-use crate::install::BLOCK_START;
+use crate::install::{BLOCK_END, BLOCK_START};
 
 pub(crate) fn team_env() -> String {
     std::env::var("AGENT_BUS_TEAM").unwrap_or_else(|_| "default".into())
@@ -223,6 +223,38 @@ pub(crate) fn tool_register(conn: &Connection, team: &str, alias: &str, args: &V
     Ok(json!({"ok": true, "team": team, "alias": alias, "id": format!("{}/{}", team, alias)}))
 }
 
+// ---------------------------------------------------------------- .agent-bus
+// the folder's identity lives in one file agent-bus owns. .mcp.json env, the hooks'
+// --team/--as and older bootstrap blocks are copies derived from it, kept so older
+// binaries and running sessions still resolve the same name
+pub(crate) const AGENT_FILE: &str = ".agent-bus";
+const AGENT_FILE_NOTE: &str = "agent-bus identity for this folder. Change it with `agent-bus doctor --team T --as A --repair`, not by hand";
+
+pub(crate) fn file_identity(dir: &Path) -> Option<(String, String)> {
+    let v: Value = serde_json::from_str(&fs::read_to_string(dir.join(AGENT_FILE)).ok()?).ok()?;
+    let (t, a) = (v["team"].as_str()?, v["alias"].as_str()?);
+    if !valid_name(t) || !valid_name(a) { return None; }
+    Some((t.to_string(), a.to_string()))
+}
+
+// writes team/alias (and tool on first write), keeping any other keys; true if changed
+pub(crate) fn write_agent_file(dir: &Path, team: &str, alias: &str, tool: Option<&str>) -> std::io::Result<bool> {
+    let path = dir.join(AGENT_FILE);
+    let old = fs::read_to_string(&path).unwrap_or_default();
+    let mut v: Value = serde_json::from_str(&old).unwrap_or(json!({}));
+    if !v.is_object() { v = json!({}); }
+    v["_"] = json!(AGENT_FILE_NOTE);
+    v["version"] = json!(1);
+    v["team"] = json!(team);
+    v["alias"] = json!(alias);
+    if let Some(t) = tool { v["tool"] = json!(t); }
+    else if v.get("tool").is_none() { v["tool"] = json!("claude"); }
+    let next = serde_json::to_string_pretty(&v).unwrap() + "\n";
+    if next == old { return Ok(false); }
+    fs::write(&path, next)?;
+    Ok(true)
+}
+
 // the identity a repo's .mcp.json configures the agent-bus server to run as
 pub(crate) fn mcp_identity(mcp_path: &Path) -> Option<(String, String)> {
     let v: Value = serde_json::from_str(&fs::read_to_string(mcp_path).ok()?).ok()?;
@@ -258,9 +290,13 @@ fn identity_from_settings(cwd: &Path) -> Option<(String, String)> {
 
 fn identity_from_bootstrap(cwd: &Path) -> Option<(String, String)> {
     let file = fs::read_to_string(cwd.join("CLAUDE.local.md")).ok()?;
-    // prefer our managed block, so a user note mentioning an identity cannot win
+    // only inside our managed block, so a user note mentioning an identity cannot win.
+    // current blocks name no identity (it lives in .agent-bus): they give None
     let s = match file.find(BLOCK_START) {
-        Some(b) => &file[b..],
+        Some(b) => {
+            let rest = &file[b..];
+            &rest[..rest.find(BLOCK_END).unwrap_or(rest.len())]
+        }
         None => file.as_str(),
     };
     let i = s.find("identity `")?;
@@ -281,7 +317,7 @@ pub(crate) fn discover_identity(cwd: &Path) -> Option<(String, String)> {
 // so a global `doctor --quiet` stays silent in unrelated projects (e.g. a home dir
 // whose settings just allow the agent-bus MCP tools)
 pub(crate) fn is_agentbus_repo(cwd: &Path) -> bool {
-    mcp_identity(&cwd.join(".mcp.json")).is_some() || discover_identity(cwd).is_some()
+    file_identity(cwd).is_some() || mcp_identity(&cwd.join(".mcp.json")).is_some() || discover_identity(cwd).is_some()
 }
 
 pub(crate) fn tool_unregister(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
@@ -476,7 +512,9 @@ pub(crate) fn list_aliases(conn: &Connection, team: &str) -> Vec<String> {
 // do not. fall through to cwd evidence so a shell in the repo is not silently default/cli.
 pub(crate) fn cwd_identity() -> Option<(String, String)> {
     let cwd = std::env::current_dir().ok()?;
-    mcp_identity(&cwd.join(".mcp.json")).or_else(|| discover_identity(&cwd))
+    file_identity(&cwd)
+        .or_else(|| mcp_identity(&cwd.join(".mcp.json")))
+        .or_else(|| discover_identity(&cwd))
 }
 
 pub(crate) fn cli_team(flags: &HashMap<String, String>) -> String {
@@ -560,6 +598,32 @@ mod tests {
         let classic = r["peers"].as_array().unwrap().iter()
             .find(|p| p["alias"] == "classic").unwrap();
         assert_eq!(classic["unread"].as_i64().unwrap(), 0);
+    }
+
+    #[test]
+    fn agent_file_roundtrips_and_keeps_other_keys() {
+        let dir = std::env::temp_dir().join(format!("ab-file-{}", short_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(file_identity(&dir), None);
+        assert!(write_agent_file(&dir, "acme", "api", Some("codex")).unwrap());
+        assert!(!write_agent_file(&dir, "acme", "api", None).unwrap()); // unchanged
+        assert_eq!(file_identity(&dir), Some(("acme".into(), "api".into())));
+        assert!(is_agentbus_repo(&dir));
+
+        // a rename keeps the tool and any key agent-bus does not own
+        let path = dir.join(AGENT_FILE);
+        let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        v["extra"] = json!(1);
+        std::fs::write(&path, v.to_string()).unwrap();
+        assert!(write_agent_file(&dir, "acme", "api2", None).unwrap());
+        let v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((v["alias"].as_str(), v["tool"].as_str(), v["extra"].as_i64()), (Some("api2"), Some("codex"), Some(1)));
+
+        // garbage or an invalid name is no identity, not a crash
+        std::fs::write(&path, r#"{"team":"a b","alias":"x"}"#).unwrap();
+        assert_eq!(file_identity(&dir), None);
+        std::fs::write(&path, "not json").unwrap();
+        assert_eq!(file_identity(&dir), None);
     }
 
     #[test]

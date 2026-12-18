@@ -214,10 +214,12 @@ pub(crate) fn home() {
 }
 
 fn identity_source(cwd: &Path) -> &'static str {
-    if crate::identity::mcp_identity(&cwd.join(".mcp.json")).is_some() {
-        ".mcp.json"
+    if crate::identity::file_identity(cwd).is_some() {
+        crate::identity::AGENT_FILE
+    } else if crate::identity::mcp_identity(&cwd.join(".mcp.json")).is_some() {
+        ".mcp.json (no .agent-bus yet: run agent-bus doctor --repair)"
     } else {
-        "session hook / CLAUDE.local.md (no agent-bus entry in .mcp.json: run agent-bus doctor)"
+        "session hook / CLAUDE.local.md (run agent-bus doctor --repair)"
     }
 }
 
@@ -437,6 +439,7 @@ pub(crate) fn add_git_excludes(target: &Path) {
         format!("/{}.mcp.json", pfx),
         format!("/{}CLAUDE.local.md", pfx),
         format!("/{}.claude/", pfx),
+        format!("/{}{}", pfx, crate::identity::AGENT_FILE),
     ];
 
     let existing = fs::read_to_string(&excl).unwrap_or_default();
@@ -646,6 +649,10 @@ pub(crate) fn write_mcp_config(repo: &str, team: &str, alias: &str, exe: &str) -
 }
 
 fn install_claude(repo: &str, team: &str, alias: &str, exe: &str) {
+    match crate::identity::write_agent_file(Path::new(repo), team, alias, Some("claude")) {
+        Ok(_) => println!("wrote {}", PathBuf::from(repo).join(crate::identity::AGENT_FILE).display()),
+        Err(e) => eprintln!("warning: could not write {}: {}", crate::identity::AGENT_FILE, e),
+    }
     let mcp_path = write_mcp_config(repo, team, alias, exe);
     println!("wrote {}", mcp_path.display());
 
@@ -715,18 +722,18 @@ fn print_copilot(team: &str, alias: &str, exe: &str) {
     println!("Then call poll() at the start of each turn (Copilot has no background watcher).");
 }
 
-pub(crate) fn bootstrap_block(team: &str, alias: &str) -> String {
-    BOOTSTRAP.replace("{team}", team).replace("{alias}", alias)
+// the block names no identity: it points at .agent-bus, so a rename never has to
+// rewrite the agent's instruction file. older blocks that carry `identity `team/alias``
+// count as drift and doctor --repair swaps them for this one
+pub(crate) fn bootstrap_block(_team: &str, _alias: &str) -> String {
+    BOOTSTRAP.to_string()
 }
 
-// only a pointer: the protocol itself ships as the MCP server's instructions, so
-// changing it no longer needs a fleet-wide doctor --repair. the identity line must
-// keep the exact `identity `team/alias`` form identity_from_bootstrap parses.
-// any older, longer block counts as drift and doctor --repair swaps it for this one
+// only a pointer: the protocol itself ships as the MCP server's instructions
 const BOOTSTRAP: &str = r#"<!-- agent-bus-bootstrap -->
 ## agent-bus (cross-session coordination)
-This repo has the `agent-bus` MCP server, identity `{team}/{alias}`.
-The agent-bus MCP server instructions describe the session protocol; `help(topic: "bus")` has the details.
+This repo is on agent-bus. Its identity is in `.agent-bus`: change it with agent-bus commands (run `agent-bus`), never by hand.
+The MCP server instructions give the protocol; `help(topic: "bus")` has details.
 If the agent-bus tools are missing, run /mcp.
 <!-- /agent-bus-bootstrap -->"#;
 
@@ -873,7 +880,8 @@ mod tests {
         assert!(bootstrap_is_canonical(&dir, "astrub", "client"));
         let first = std::fs::read_to_string(&path).unwrap();
         assert!(first.contains("local notes"));
-        assert!(first.contains("identity `astrub/client`"));
+        assert!(first.contains("`.agent-bus`"));
+        assert!(!first.contains("identity `"));
         assert!(!first.contains("while true; do stat"));
         assert!(!refresh_bootstrap(&dir, "astrub", "client").unwrap());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), first);

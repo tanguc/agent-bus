@@ -204,7 +204,7 @@ mod tests {
 
     // lives here rather than in the install.rs tests: the pointer replaced the long block
     #[test]
-    fn old_long_bootstrap_is_drift_and_repair_keeps_notes_and_identity() {
+    fn old_long_bootstrap_is_drift_and_repair_keeps_notes() {
         let dir = std::env::temp_dir().join(format!("ab-ptr-{}", crate::db::short_id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("CLAUDE.local.md");
@@ -222,7 +222,8 @@ mod tests {
         assert!(!now.contains("Monitor("));
         assert_eq!(now.matches(crate::install::BLOCK_START).count(), 1);
         assert!(now.contains("run /mcp"));
-        assert_eq!(crate::identity::discover_identity(&dir), Some(("astrub".into(), "client".into())));
+        // the new block names no identity, and a note below it must not be read as one
+        assert_eq!(crate::identity::discover_identity(&dir), None);
         let block = crate::install::bootstrap_block("astrub", "client");
         assert!(block.split_whitespace().count() < 50, "pointer is {} words", block.split_whitespace().count());
         assert!(!crate::install::refresh_bootstrap(&dir, "astrub", "client").unwrap());

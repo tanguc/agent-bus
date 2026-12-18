@@ -38,19 +38,22 @@ The block that `install` writes to a repo's `CLAUDE.local.md` is the `BOOTSTRAP`
 4. Run `agent-bus doctor --repair` only where the bootstrap or the SessionStart hook is the drift. If the `config` check fails, look at the repo before repairing it.
 5. Before repairing a repo that has no `CLAUDE.local.md` yet, confirm `CLAUDE.local.md`, `.mcp.json` and `.claude/` are in its `.git/info/exclude`. Some repos must never show agent files in git.
 
-`doctor --repair` recreates a missing or mismatched `.mcp.json`, replaces every managed SessionStart hook in the repo with one canonical doctor + `doorbell --once` hook, and refreshes the managed `CLAUDE.local.md` block. Content outside the block is kept. The hook cleanup removes stale hooks whatever identity they carry, so don't narrow it to the expected identity.
+`doctor --repair` writes a missing or mismatched `.agent-bus`, recreates a missing or mismatched `.mcp.json`, replaces every managed SessionStart hook in the repo with one canonical doctor + `doorbell --once` hook, and refreshes the managed `CLAUDE.local.md` block. Content outside the block is kept. The hook cleanup removes stale hooks whatever identity they carry, so don't narrow it to the expected identity.
 
 `doctor` warns `artifacts_local` when an agent file is tracked by git. That is the right call for a public repo and a deliberate choice for a private one, so check the repo's visibility before untracking anything.
 
 ## Rename an identity
 
-An identity lives in three places, and a half-migrated repo gets a doorbell that rings for an inbox the MCP server can't poll:
+A repo's identity lives in `.agent-bus`, a small JSON file agent-bus owns (local-only, excluded from git). Copies of it, kept so older binaries and running sessions resolve the same name:
 
 1. `.mcp.json`: the `AGENT_BUS_TEAM` and `AGENT_BUS_ALIAS` env values.
-2. The SessionStart hook in `.claude/settings.local.json`: its `--team` and `--as` flags.
-3. The doorbell command in the `CLAUDE.local.md` block.
+2. The SessionStart and wake hooks in `.claude/settings.local.json`: their `--team` and `--as` flags.
 
-Run `agent-bus doctor --team <team> --as <alias> --repair` in the repo. It rewrites `.mcp.json`, both hooks (session and wake) and the `CLAUDE.local.md` block to the new identity. Then restart the session so it registers the new name. Don't edit `.mcp.json` and run a bare `doctor --repair`: repair takes the identity from the hook and the block before `.mcp.json`, so it puts the old name back. The old identity keeps its history; `agent-bus unregister team/old` drops it. Don't use `agent-bus install` to migrate: it overwrites the registered capability card. To find half-migrated repos, compare the three values across every repo found with the `find` above.
+The `CLAUDE.local.md` block names no identity; it points at `.agent-bus`. `doctor` takes the expected identity from its own `--team`/`--as` flags, then `.agent-bus`, then the hooks, then `.mcp.json`, and `--repair` rewrites every copy from it. A half-migrated repo gets a doorbell that rings for an inbox the MCP server can't poll, which is why the copies are never edited by hand.
+
+To rename, run `agent-bus doctor --team <team> --as <alias> --repair` in the repo, then restart the session so it registers the new name. The old identity keeps its history; `agent-bus unregister team/old` drops it. Don't use `agent-bus install` to migrate: it overwrites the registered capability card.
+
+Repos set up before `.agent-bus` existed have no file: `doctor` warns `agent_file`, and `doctor --repair` writes it from the current identity and swaps the old block for the pointer.
 
 If a repo config points at a team that was deleted, the next MCP start recreates the team. `doctor` warns about this.
 

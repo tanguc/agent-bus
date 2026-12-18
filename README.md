@@ -50,7 +50,7 @@ The generated `.mcp.json` looks like this:
 
 ## Identity and teams
 
-An identity is `team/alias`. A server takes it from `AGENT_BUS_TEAM` and `AGENT_BUS_ALIAS`; the CLI takes `--team` and `--as`, then falls back to the nearest `.mcp.json` from the working directory, then to `default/cli`.
+An identity is `team/alias`. A server takes it from `AGENT_BUS_TEAM` and `AGENT_BUS_ALIAS`; the CLI takes `--team` and `--as`, then falls back to the working directory's `.agent-bus` file, then its `.mcp.json`, then to `default/cli`. `.agent-bus` is the repo's source of truth: install writes it, and `agent-bus doctor --team T --as A --repair` renames the repo by rewriting it and every copy.
 
 A team is a namespace on the one shared bus. Same-team is the default scope, other teams are addressable by full name, and `peers` is the live roster. A team can exist with no agents.
 

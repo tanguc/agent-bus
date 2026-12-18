@@ -4,7 +4,7 @@ The agent-bus MCP server sends a short version of this protocol as its MCP `inst
 
 ## identity
 
-Each repo has one bus identity, `team/alias`, set in its `.mcp.json` (`AGENT_BUS_TEAM`, `AGENT_BUS_ALIAS`). `CLAUDE.local.md` keeps a short pointer with the same identity so `agent-bus doctor` can recover it if `.mcp.json` goes missing. Every Claude session in the repo, worktrees included, starts with that identity and shares it through a pool.
+Each repo has one bus identity, `team/alias`, stored in its `.agent-bus` file. `.mcp.json` (`AGENT_BUS_TEAM`, `AGENT_BUS_ALIAS`) and the hooks carry copies that `agent-bus doctor --repair` keeps in line with it. `CLAUDE.local.md` holds a short pointer to `.agent-bus` and names no identity. Every Claude session in the repo, worktrees included, starts with that identity and shares it through a pool.
 
 ## session start
 
