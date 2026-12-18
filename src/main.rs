@@ -32,6 +32,7 @@ mod cli;
 mod db;
 mod doctor;
 mod doorbell;
+mod events;
 mod hygiene;
 mod identity;
 mod install;
@@ -66,7 +67,7 @@ fn main() {
         let v = pool::tool_help(&json!({"topic": pos[0]}));
         match v["text"].as_str() {
             Some(t) => println!("{}", t),
-            None => { eprintln!("error: no help topic `{}` (try: agent-bus help bus, agent-bus help pools)", pos[0]); std::process::exit(2); }
+            None => { eprintln!("error: no help topic `{}` (try: agent-bus help bus, agent-bus help pools, agent-bus help events)", pos[0]); std::process::exit(2); }
         }
         return;
     }
@@ -111,6 +112,7 @@ fn main() {
         "min-version"         => release::cli_min_version(&flags),
         "wait"                => { release::guard_long_lived("wait"); wake::cli_wait(&flags) }
         "wake"                => wake::cli_wake(&flags, &pos),
+        "events"              => events::cli_events(&flags, &pos),
         "pool"                => cli_pool(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),
         "sync"                => cli_sync(&flags),

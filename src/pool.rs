@@ -1311,6 +1311,7 @@ pub(crate) fn tool_help(args: &Value) -> Value {
         "pools" | "pool" | "" => json!({"ok": true, "topic": "pools", "text": MANUAL}),
         "bus" => json!({"ok": true, "topic": "bus", "text": crate::mcp::BUS_MANUAL}),
         "release" => json!({"ok": true, "topic": "release", "text": crate::release::MANUAL}),
+        "events" => json!({"ok": true, "topic": "events", "text": include_str!("../docs/events.md")}),
         other => fail(
             "unknown_topic",
             format!("no help topic '{}'", other),

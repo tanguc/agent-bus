@@ -230,8 +230,20 @@ pub(crate) fn tool_register(conn: &Connection, team: &str, alias: &str, args: &V
 pub(crate) const AGENT_FILE: &str = ".agent-bus";
 const AGENT_FILE_NOTE: &str = "agent-bus identity for this folder. Change it with `agent-bus doctor --team T --as A --repair`, not by hand";
 
-pub(crate) fn file_identity(dir: &Path) -> Option<(String, String)> {
+pub(crate) fn read_agent_file(dir: &Path) -> Option<Value> {
     let v: Value = serde_json::from_str(&fs::read_to_string(dir.join(AGENT_FILE)).ok()?).ok()?;
+    v.is_object().then_some(v)
+}
+
+// temp file + rename, so a reader never sees half a file
+pub(crate) fn write_json_atomic(path: &Path, v: &Value) -> std::io::Result<()> {
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    fs::write(&tmp, serde_json::to_string_pretty(v).unwrap() + "\n")?;
+    fs::rename(&tmp, path)
+}
+
+pub(crate) fn file_identity(dir: &Path) -> Option<(String, String)> {
+    let v = read_agent_file(dir)?;
     let (t, a) = (v["team"].as_str()?, v["alias"].as_str()?);
     if !valid_name(t) || !valid_name(a) { return None; }
     Some((t.to_string(), a.to_string()))
@@ -251,7 +263,7 @@ pub(crate) fn write_agent_file(dir: &Path, team: &str, alias: &str, tool: Option
     else if v.get("tool").is_none() { v["tool"] = json!("claude"); }
     let next = serde_json::to_string_pretty(&v).unwrap() + "\n";
     if next == old { return Ok(false); }
-    fs::write(&path, next)?;
+    write_json_atomic(&path, &v)?;
     Ok(true)
 }
 

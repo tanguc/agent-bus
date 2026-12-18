@@ -113,7 +113,7 @@ pub(crate) fn short_id() -> String {
 // user_version and run their own CREATE IF NOT EXISTS batch on every open of the same db
 type Migration = fn(&Connection) -> rusqlite::Result<()>;
 
-pub(crate) const MIGRATIONS: &[Migration] = &[migrate_baseline, migrate_indexes, migrate_release];
+pub(crate) const MIGRATIONS: &[Migration] = &[migrate_baseline, migrate_indexes, migrate_release, migrate_events];
 
 // v1: the shape 0.2.21 built on every open. idempotent, so it also lifts any older db
 // (pre-teams, pre-guests, pre-pools) that never had a user_version
@@ -140,6 +140,11 @@ fn migrate_indexes(conn: &Connection) -> rusqlite::Result<()> {
 // v3: procs (running serve/doorbell processes) and meta (min_version), see release.rs
 fn migrate_release(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(release::RELEASE_SCHEMA)
+}
+
+// v4: events_log, the history of acked .agent-bus events, see events.rs
+fn migrate_events(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(crate::events::EVENTS_SCHEMA)
 }
 
 fn add_column(conn: &Connection, table: &str, col: &str, decl: &str) -> rusqlite::Result<()> {

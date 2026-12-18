@@ -55,7 +55,7 @@ fn migrate_fresh_db_then_reopen_writes_nothing() {
     assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len() as i64);
     assert_eq!(
         index_names(&c),
-        vec!["idx_messages_recipient", "idx_messages_task", "idx_pool_tickets_session"]
+        vec!["idx_events_log_identity", "idx_messages_recipient", "idx_messages_task", "idx_pool_tickets_session"]
     );
     assert!(has_column(&c, "peers", "expires_at"));
     assert!(has_column(&c, "pool_tickets", "delivered_at"));
@@ -95,7 +95,7 @@ fn migrate_v0221_db_keeps_data_and_old_binaries_working() {
     }
     let c = open_db_at(&path).unwrap();
     assert_eq!(schema_version(&c).unwrap(), MIGRATIONS.len() as i64);
-    assert_eq!(index_names(&c).len(), 3);
+    assert_eq!(index_names(&c).len(), 4);
     assert_eq!(unread_count(&c, "astrub", "client"), 1);
     drop(c);
 
@@ -145,7 +145,7 @@ fn migrate_pre_team_db() {
     assert!(teams.contains(&"astrub".to_string()) && teams.contains(&"sergen".to_string()), "{:?}", teams);
     assert!(has_column(&c, "peers", "ephemeral"));
     assert!(has_column(&c, "pool_tickets", "msg_id"));
-    assert_eq!(index_names(&c).len(), 3);
+    assert_eq!(index_names(&c).len(), 4);
     drop(c);
     let _ = fs::remove_dir_all(&d);
 }

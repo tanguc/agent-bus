@@ -703,7 +703,7 @@ pub(crate) const COMMANDS: &[&str] = &[
     "prune", "peers", "roster", "teams", "create-team", "delete-team",
     "rename-team", "register", "guest", "unregister", "whoami",
     "doctor", "doorbell", "install-hook", "sync", "version", "--version", "-V",
-    "pool", "clean", "stats", "min-version", "wait", "wake",
+    "pool", "clean", "stats", "min-version", "wait", "wake", "events",
 ];
 
 // reject typo'd flags and stray arguments rather than acting on a wrong target
@@ -747,6 +747,7 @@ pub(crate) fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
         "wait"                 => (&["team", "as", "session"], 0),
         "wake"                 => (&["team", "as", "json"], 1), // positional: on | off | status
+        "events"               => (&["choice", "all"], 2),      // positionals: [ack <id>]
         "pool"                 => (&["team", "as", "name", "note"], 2), // positionals: action [name]
         "sync"                 => (&["fix"], 0),
         "clean"                => (&["fix"], 0),
@@ -771,11 +772,14 @@ pub(crate) fn usage() -> &'static str {
      \x20                            --session watches one session's pool mailbox\n\
      wait [--team t --as a] [--session id]   asyncRewake hook: exits 2 with a BUS: line on new mail\n\
      wake [on|off|status]          wire the wait hooks into this repo (docs/wake.md)\n\
+     events [--all]                what agent-bus changed here and what to do about it\n\
+     events ack <id> [--choice c]  mark an event handled (history: events --all)\n\
      pool [join [--name n] | take | give <name> | release] [--note ..]\n\
      \x20                            sessions of one repo: members, roles, master swap\n\
      help bus                      session protocol reference (start, doorbells, sending)\n\
      help pools                    manual for pools (master/worker, tickets, errors)\n\
      help release                  installs, running binaries, min-version\n\
+     help events                   the .agent-bus event queue\n\
      prune [--days N] [--guests [--all]]\n\
      peers [--team t|*] [--unread]\n\
      roster                        alias for peers (my team)\n\

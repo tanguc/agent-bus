@@ -252,6 +252,8 @@ fn show_identity(team: &str, alias: &str) {
         None => println!("  bus       not registered yet (a Claude session here registers it)"),
     }
     println!("  wake      {}", wake);
+    let pending = crate::events::pending(&cwd).len();
+    if pending > 0 { println!("  events    {} pending (agent-bus events)", pending); }
     println!();
     println!("This folder already has an identity, so setup was skipped.");
     println!("  agent-bus doctor              check the wiring");
@@ -635,9 +637,27 @@ pub(crate) fn write_mcp_config(repo: &str, team: &str, alias: &str, exe: &str) -
 }
 
 fn install_claude(repo: &str, team: &str, alias: &str, exe: &str) {
+    let before = crate::identity::file_identity(Path::new(repo));
     match crate::identity::write_agent_file(Path::new(repo), team, alias, Some("claude")) {
         Ok(_) => println!("wrote {}", PathBuf::from(repo).join(crate::identity::AGENT_FILE).display()),
         Err(e) => eprintln!("warning: could not write {}: {}", crate::identity::AGENT_FILE, e),
+    }
+    if let Some((ot, oa)) = before {
+        let by = "agent-bus setup / install";
+        let ev = if (ot.as_str(), oa.as_str()) == (team, alias) {
+            crate::events::NewEvent {
+                kind: "setup", by,
+                summary: format!("setup ran again for {}/{}", team, alias),
+                instructions: "The capability card was replaced by a generic one: call register with a card that says what this agent does. Restart the agent session in this folder to load the rewritten config.".into(),
+                side_effects: vec![".agent-bus, .mcp.json, hooks and the instruction block rewritten".into(), "capability card replaced".into()],
+                choices: vec![],
+            }
+        } else {
+            let mut e = crate::events::rename_event(&ot, &oa, team, alias, by);
+            e.instructions.push_str(" The capability card was replaced by a generic one: call register with a real card after the restart.");
+            e
+        };
+        let _ = crate::events::push(Path::new(repo), ev);
     }
     let mcp_path = write_mcp_config(repo, team, alias, exe);
     println!("wrote {}", mcp_path.display());
@@ -718,9 +738,9 @@ pub(crate) fn bootstrap_block(_team: &str, _alias: &str) -> String {
 // only a pointer: the protocol itself ships as the MCP server's instructions
 const BOOTSTRAP: &str = r#"<!-- agent-bus-bootstrap -->
 ## agent-bus (cross-session coordination)
-This repo is on agent-bus. Its identity is in `.agent-bus`: change it with agent-bus commands (run `agent-bus`), never by hand.
-The MCP server instructions give the protocol; `help(topic: "bus")` has details.
-If the agent-bus tools are missing, run /mcp.
+This repo is on agent-bus; its identity is in `.agent-bus`, changed only through agent-bus commands.
+At session start run `agent-bus events` and handle what it lists.
+Protocol: the MCP server instructions and `help(topic: "bus")`. Tools missing: run /mcp.
 <!-- /agent-bus-bootstrap -->"#;
 
 #[cfg(test)]

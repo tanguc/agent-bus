@@ -28,6 +28,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
         "pool"              => pool::tool_pool(conn, team, alias),
         "pool_role"         => pool::tool_pool_role(conn, team, alias, args),
         "help"              => Ok(pool::tool_help(args)),
+        "events"            => crate::events::tool_events(conn, args),
         "peek" | "history"  => tool_peek(conn, args),
         "tasks"             => tool_tasks(conn, team, alias, args),
         "peers"             => tool_peers(conn, team, args),
@@ -44,6 +45,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
         Err(e) => json!({"ok": false, "error": e.to_string()}),
     };
     wake::annotate(name, &mut out);
+    crate::events::annotate(name, &mut out);
     log::tool(conn, team, alias, name, args, &out, before.as_ref());
     out
 }
@@ -86,6 +88,15 @@ fn tools_list() -> Value {
             "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires (repos without wake hooks). Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master, and master_down says the master's session is not running (ask the user whether to take master). If role_changed is present, your role just changed: follow its next list.",
             "inputSchema": {"type":"object","properties":{
                 "ack": {"type":"string","description":"optional, ignored — reserved; lets clients emit a well-formed arg"}
+            }}
+        },
+        {
+            "name": "events",
+            "description": "What agent-bus changed in this repo (rename, setup, ...) and what to do about it. poll and pool_join carry events.pending when any wait: call this then, before other work. Each event has summary, instructions, side_effects and maybe choices. Do what instructions says; if there are choices, ask the user, do the chosen one, then ack with choice. Without arguments it lists; ack=<id> marks one handled (it moves to history, all=true shows it).",
+            "inputSchema": {"type":"object","properties":{
+                "ack":    {"type":"string","description":"event id to mark handled"},
+                "choice": {"type":"string","description":"the user's choice, required when the event has choices"},
+                "all":    {"type":"boolean","description":"also list handled events"}
             }}
         },
         {
@@ -250,7 +261,7 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["name"], "agent-bus");
         assert!(handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let resp = handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 13);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 14);
     }
 
     #[test]

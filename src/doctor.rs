@@ -74,6 +74,11 @@ pub(crate) fn cli_doctor(flags: &HashMap<String, String>) {
             match write_agent_file(&cwd, et, ea, None) {
                 Ok(_) => {
                     if let Ok(canon) = cwd.canonicalize() { add_git_excludes(&canon); }
+                    if let Some((ot, oa)) = have.as_ref() {
+                        let by = if flags.contains_key("team") { format!("agent-bus doctor --team {} --as {} --repair", et, ea) }
+                                 else { "agent-bus doctor --repair".to_string() };
+                        let _ = crate::events::push(&cwd, crate::events::rename_event(ot, oa, et, ea, &by));
+                    }
                     checks.push(json!({"check":"agent_file","status":"warn",
                         "note":format!("wrote {} -> {}/{}", AGENT_FILE, et, ea)}));
                 }
@@ -90,6 +95,13 @@ pub(crate) fn cli_doctor(flags: &HashMap<String, String>) {
             };
             checks.push(json!({"check":"agent_file","status":"warn","note":note}));
         }
+    }
+    // pending events reach the agent here: the SessionStart hook prints --quiet warnings
+    let pending = crate::events::pending(&cwd).len();
+    if pending > 0 {
+        checks.push(json!({"check":"events","status":"warn",
+            "note":format!("{} pending event{} from agent-bus: run 'agent-bus events' and handle {} before other work",
+                pending, if pending == 1 { "" } else { "s" }, if pending == 1 { "it" } else { "them" })}));
     }
     if let Some((et, ea)) = expected.as_ref() {
         let actual = mcp_identity(&mcp);
