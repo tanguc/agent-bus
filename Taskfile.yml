@@ -27,6 +27,11 @@ tasks:
       - scripts/install.sh {{.CLI_ARGS}}
       - 'echo "next: run \"agent-bus\" in a repo to see its identity, or to set one up"'
 
+  mcpb:
+    desc: Pack the Claude desktop extension -> target/agent-bus.mcpb (needs npx)
+    cmds:
+      - scripts/build-mcpb.sh
+
   uninstall:
     desc: Remove the global binary
     cmds:

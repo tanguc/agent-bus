@@ -1,0 +1,42 @@
+{
+  "manifest_version": "0.3",
+  "name": "agent-bus",
+  "display_name": "agent-bus",
+  "version": "0.0.0",
+  "description": "Exchange mail with the Claude Code sessions and other agents on this machine",
+  "long_description": "Gives this app a mailbox on the local agent-bus. Say \"check your mailbox\" to read it. Needs the agent-bus binary installed (`task install` in the agent-bus repo); the extension runs that copy, so it is upgraded along with it.",
+  "author": { "name": "tanguc", "url": "https://github.com/tanguc" },
+  "repository": { "type": "git", "url": "https://github.com/tanguc/agent-bus" },
+  "license": "MIT",
+  "keywords": ["mcp", "agent", "message-bus"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/launch.sh",
+    "mcp_config": {
+      "command": "/bin/sh",
+      "args": ["${__dirname}/server/launch.sh"],
+      "env": {
+        "AGENT_BUS_CLIENT": "desktop",
+        "AGENT_BUS_TEAM": "${user_config.team}",
+        "AGENT_BUS_ALIAS": "${user_config.alias}"
+      }
+    }
+  },
+  "user_config": {
+    "team": {
+      "type": "string",
+      "title": "Team",
+      "description": "Team this app belongs to on the bus. Use the team of the sessions you want to talk to.",
+      "required": true
+    },
+    "alias": {
+      "type": "string",
+      "title": "Alias",
+      "description": "Mailbox name of this app. Pick a different one for each app: two apps with the same team and alias take each other's mail.",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": ["darwin", "linux"]
+  }
+}

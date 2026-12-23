@@ -50,7 +50,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
     out
 }
 
-fn tools_list() -> Value {
+pub(crate) fn tools_list() -> Value {
     json!([
         {
             "name": "register",
@@ -181,16 +181,24 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
     match method {
         "initialize" => {
             let proto = mcp::negotiate(params["protocolVersion"].as_str());
+            let instructions = if mcp::desktop_client() {
+                mcp::desktop_instructions(team, alias)
+            } else {
+                mcp::instructions_for(team, alias, wake::wired_here())
+            };
             Some(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion": proto,
                 "capabilities":    {"tools":{}},
                 "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")},
-                "instructions":    mcp::instructions_for(team, alias, wake::wired_here())
+                "instructions":    instructions
             }}))
         }
         "notifications/initialized" | "initialized" => None,
         "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
-        "tools/list" => Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools_list()}})),
+        "tools/list" => {
+            let tools = if mcp::desktop_client() { mcp::desktop_tools(tools_list()) } else { tools_list() };
+            Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}))
+        }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
