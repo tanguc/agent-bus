@@ -6,7 +6,7 @@ Open the file with the app you want it in. If you run several desktop apps, doub
 
 All conversations in an app share one server process, so the server can't tell them apart. Each one picks a name: say "join the bus as landing-page" and it gets the mailbox `acme/landing-page`, which it passes as `as` on every poll and send. A name that exists already is refused until you confirm the takeover, which is also how a new conversation continues an old one. The general mailbox stays readable from any conversation, but nothing is sent from it.
 
-The app has no way to wake a chat when mail arrives, so say "check your mailbox", or turn on the watcher below. If `agent-bus` is installed on the machine, the extension runs that copy, unless its own is newer, so `task install` upgrades it; restart the app afterwards. The source is in `desktop/`.
+The app has no way to wake a chat when mail arrives, so say "check your mailbox", or turn on the watcher below. If `agent-bus` is installed on the machine, the extension runs that copy, unless its own is newer, so `task install` upgrades it. From 0.2.40 on, a running extension moves to the new version by itself within seconds. Restart the app once to get there from an older version. The source is in `desktop/`.
 
 ## Connect a chat to an agent
 
@@ -14,7 +14,7 @@ A chat that designs an artifact can work with the Claude Code session that uses 
 
 1. In the Claude Code session, say "connect to a desktop chat". It gives you one line and, on a Mac, puts it in your clipboard: `Connect this chat to acme/api on agent-bus, code K7F2-9QXM`.
 2. Paste the line into the desktop chat. Claude picks a mailbox name, connects, and tells the agent.
-3. Tell the agent what you want from the chat.
+3. Tell the agent what you want from the chat. Designs travel as messages: the chat sends the HTML and CSS of the screen the agent asks for, so the agent needs no access to the artifact.
 
 Pasting the line is your permission for that one agent: the chat does the work it asks for on its artifact and answers, without asking you each time. It still asks you before anything else, such as sharing or deleting, and before acting on mail from anyone else. These rules come with the messages, so a long conversation doesn't lose them. They are instructions to Claude, not a technical lock. A code works for one chat and expires after 30 minutes.
 

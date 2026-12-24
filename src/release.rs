@@ -329,6 +329,57 @@ pub(crate) fn serve_heartbeat(info: ProcInfo) {
     });
 }
 
+// the desktop app starts its extension once and has no /mcp to reconnect it, so serve
+// replaces itself when its binary changed: same process, same pipes, new code. serve keeps
+// nothing in memory between requests that the environment doesn't give it again
+pub(crate) struct SelfUpdate {
+    exe: std::path::PathBuf,
+    // what is running, or a replacement that didn't start
+    known: Option<Stamp>,
+    initialized: bool,
+    pub resumed: bool,
+}
+
+const RESUMED: &str = "AGENT_BUS_RESUMED";
+
+impl SelfUpdate {
+    pub(crate) fn new(me: &ProcInfo) -> Self {
+        let resumed = std::env::var_os(RESUMED).is_some();
+        SelfUpdate { exe: me.exe.clone().into(), known: me.start, initialized: resumed, resumed }
+    }
+
+    // the handshake isn't repeated, so nothing is replaced before it is done
+    pub(crate) fn saw(&mut self, line: &str) {
+        if !self.initialized { self.initialized = line.contains("notifications/initialized"); }
+    }
+
+    // returns once there is something to read, or not at all when a new binary took over
+    #[cfg(unix)]
+    pub(crate) fn wait_for_input(&mut self) {
+        loop {
+            let mut p = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
+            if unsafe { libc::poll(&mut p, 1, 3_000) } != 0 { return; }
+            let now = stamp(&self.exe);
+            if !self.initialized || now.is_none() || self.known.is_none() || now == self.known { continue; }
+            self.known = now;
+            // a binary that doesn't start would take the extension down with it
+            let runs = std::process::Command::new(&self.exe).arg("version")
+                .stdin(std::process::Stdio::null()).output().map(|o| o.status.success()).unwrap_or(false);
+            if !runs || stamp(&self.exe) != now {
+                eprintln!("[agent-bus] the new binary does not run, staying on {}", env!("CARGO_PKG_VERSION"));
+                continue;
+            }
+            eprintln!("[agent-bus] new binary, starting it");
+            use std::os::unix::process::CommandExt;
+            let e = std::process::Command::new(&self.exe).args(std::env::args_os().skip(1)).env(RESUMED, "1").exec();
+            eprintln!("[agent-bus] could not start it: {}", e);
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn wait_for_input(&mut self) {}
+}
+
 // added to every tool result once serve's binary changed on disk
 pub(crate) fn serve_stale_note(info: &ProcInfo) -> Option<String> {
     if info.exe_state() == ExeState::Same { return None; }

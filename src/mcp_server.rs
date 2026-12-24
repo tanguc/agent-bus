@@ -6,7 +6,7 @@ use crate::{desktop, hygiene, log, mcp, pair, plugin, pool, release, wake};
 use crate::identity::{alias_env, team_env, tool_create_team, tool_delete_team, tool_guest, tool_peers, tool_register, tool_rename_team, tool_unregister};
 use crate::mailbox::{tool_peek, tool_prune, tool_sync, tool_tasks};
 use crate::db::{db_path, open_db};
-use std::io;
+use std::io::{self, BufReader};
 use std::io::{BufRead, Write};
 
 pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, args: &Value) -> Value {
@@ -198,7 +198,7 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
             };
             Some(json!({"jsonrpc":"2.0","id":id,"result":{
                 "protocolVersion": proto,
-                "capabilities":    {"tools":{}},
+                "capabilities":    if desktop::active() { json!({"tools":{"listChanged":true}}) } else { json!({"tools":{}}) },
                 "serverInfo":      {"name":"agent-bus","version":env!("CARGO_PKG_VERSION")},
                 "instructions":    instructions
             }}))
@@ -267,14 +267,25 @@ pub(crate) fn serve() {
     eprintln!("[agent-bus] serve {}/{} db={}", team, alias, db_path().display());
     let me = release::ProcInfo::current("serve", &format!("{}/{}", team, alias));
     release::serve_heartbeat(me.clone());
-    let stdin = io::stdin();
     let mut out = io::stdout();
-    for line in stdin.lock().lines() {
-        let line = match line {
-            Ok(l)  => l,
-            Err(_) => break,
-        };
-        let line = line.trim();
+    let mut input = BufReader::new(io::stdin());
+    let mut update = desktop::active().then(|| release::SelfUpdate::new(&me));
+    if update.as_ref().map(|u| u.resumed).unwrap_or(false) {
+        // the client asked for the tools of the version before this one
+        let _ = writeln!(out, "{}", json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}));
+        let _ = out.flush();
+    }
+    let mut buf = String::new();
+    loop {
+        // only between requests, with nothing read ahead that the next process would miss
+        if let Some(u) = update.as_mut().filter(|_| input.buffer().is_empty()) { u.wait_for_input(); }
+        buf.clear();
+        match input.read_line(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let line = buf.trim();
+        if let Some(u) = update.as_mut() { u.saw(line); }
         if line.is_empty() { continue; }
         if let Some(mut resp) = mcp::respond(line, |req| handle(&conn, &mut team, &mut alias, req)) {
             if let Some(note) = release::serve_stale_note(&me) { release::annotate_stale(&mut resp, &note); }

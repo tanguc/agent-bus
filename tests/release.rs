@@ -146,3 +146,54 @@ fn doctor_repair_json_keeps_stdout_pure_json() {
     assert!(!mcp.contains("/target/"), "{}", mcp);
     fs::remove_dir_all(home).ok();
 }
+
+// the desktop app never restarts its extension, so serve has to follow an update by itself
+#[test]
+fn a_desktop_server_moves_to_a_new_binary_and_keeps_its_client() {
+    use std::io::{BufRead, BufReader};
+    let home = scratch("update");
+    let exe = home.join("agent-bus");
+    let install = |broken: bool| {
+        let new = home.join("agent-bus.new");
+        if broken {
+            fs::write(&new, "#!/bin/sh\nexit 1\n").unwrap();
+            Command::new("chmod").args(["+x", new.to_str().unwrap()]).status().unwrap();
+        } else {
+            fs::copy(env!("CARGO_BIN_EXE_agent-bus"), &new).unwrap();
+        }
+        fs::rename(&new, &exe).unwrap();
+    };
+    install(false);
+    let mut child = Command::new(&exe).arg("serve").current_dir(&home)
+        .env("HOME", &home).env("AGENT_BUS_HOME", home.join(".agent-bus")).env("AGENT_BUS_CLIENT", "desktop")
+        .env("AGENT_BUS_TEAM", "home").env("AGENT_BUS_ALIAS", "desktop").env_remove("AGENT_BUS_DB")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel::<serde_json::Value>();
+    let out = child.stdout.take().unwrap();
+    std::thread::spawn(move || for l in BufReader::new(out).lines().map_while(Result::ok) {
+        if tx.send(serde_json::from_str(&l).unwrap()).is_err() { break; }
+    });
+    let mut ask = |line: &str| { writeln!(to, "{}", line).unwrap(); to.flush().unwrap(); };
+    let next = |secs| rx.recv_timeout(std::time::Duration::from_secs(secs));
+
+    ask(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#);
+    assert_eq!(next(10).unwrap()["result"]["capabilities"]["tools"]["listChanged"], true);
+    ask(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#);
+
+    install(true);
+    assert!(next(5).is_err(), "a binary that doesn't start must not take over");
+    ask(r#"{"jsonrpc":"2.0","id":2,"method":"tools/list"}"#);
+    assert_eq!(next(10).unwrap()["id"], 2);
+
+    install(false);
+    assert_eq!(next(15).unwrap()["method"], "notifications/tools/list_changed");
+    ask(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"peers","arguments":{}}}"#);
+    let r = next(10).unwrap();
+    assert_eq!(r["id"], 3);
+    assert!(!r.to_string().contains("stale_binary"), "{}", r);
+    drop(ask);
+    drop(to);
+    assert!(child.wait().unwrap().success());
+    fs::remove_dir_all(home).ok();
+}
