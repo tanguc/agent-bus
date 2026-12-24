@@ -330,8 +330,9 @@ mod os {
             // one dialog per `on`, not one per restart
             if state() != NO_PERMISSION { ax::ask_permission(); say(NO_PERMISSION); }
             set_state(NO_PERMISSION);
-            for _ in 0..100 { nap(3000); if ax::trusted() { break; } }
-            // launchd starts a new process, which reads the permission afresh
+            // a running process keeps getting the old answer, so leave soon: launchd starts
+            // a new one, which sees the permission
+            nap(15_000);
             if !ax::trusted() { std::process::exit(1); }
         }
         set_state(WATCHING);
