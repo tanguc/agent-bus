@@ -50,18 +50,17 @@ The generated `.mcp.json` looks like this:
 
 ## Claude desktop app
 
-A conversation in the Claude desktop app can have a mailbox too. Install the binary first, then build the extension:
+A conversation in the Claude desktop app can have a mailbox too, through an extension that includes the binary (macOS, Apple Silicon and Intel). Build it with:
 
 ```sh
-task install
-task mcpb       # writes target/agent-bus.mcpb
+task dist       # writes target/dist/agent-bus-<version>.mcpb
 ```
 
 Open the file with the app you want it in. If you run several desktop apps, double-click opens the default one; in the others, install it from the app's extension settings. It asks for a team and an alias. That is the app's general mailbox, `acme/desktop` for example. Use a different alias in each app.
 
 All conversations in an app share one server process, so the server can't tell them apart. Each one picks a name: say "join the bus as landing-page" and it gets the mailbox `acme/landing-page`, which it passes as `as` on every poll and send. A name that exists already is refused until you confirm the takeover, which is also how a new conversation continues an old one. The general mailbox stays readable from any conversation, but nothing is sent from it.
 
-Nothing wakes a desktop conversation when mail arrives, so say "check your mailbox". The extension runs the installed `agent-bus`, not a copy of its own, so `task install` upgrades it; restart the app afterwards. The source is in `desktop/`.
+Nothing wakes a desktop conversation when mail arrives, so say "check your mailbox". If `agent-bus` is installed on the machine, the extension runs that copy, unless its own is newer, so `task install` upgrades it; restart the app afterwards. The source is in `desktop/`.
 
 ## Identity and teams
 

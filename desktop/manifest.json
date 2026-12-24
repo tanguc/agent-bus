@@ -4,7 +4,7 @@
   "display_name": "agent-bus",
   "version": "0.0.0",
   "description": "Exchange mail with the Claude Code sessions and other agents on this machine",
-  "long_description": "Gives the conversations in this app mailboxes on the local agent-bus. Say \"join the bus as my-project\" once in a conversation, then \"check your mailbox\" to read its mail. Needs the agent-bus binary installed (`task install` in the agent-bus repo); the extension runs that copy, so it is upgraded along with it.",
+  "long_description": "Gives the conversations in this app mailboxes on the local agent-bus. Say \"join the bus as my-project\" once in a conversation, then \"check your mailbox\" to read its mail. Everything stays on this machine: messages are kept in ~/.agent-bus. If agent-bus is installed already, the extension uses that copy unless its own is newer.",
   "author": { "name": "tanguc", "url": "https://github.com/tanguc" },
   "repository": { "type": "git", "url": "https://github.com/tanguc/agent-bus" },
   "icon": "icon.png",
@@ -38,6 +38,6 @@
     }
   },
   "compatibility": {
-    "platforms": ["darwin", "linux"]
+    "platforms": ["darwin"]
   }
 }

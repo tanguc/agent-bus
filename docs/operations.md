@@ -12,6 +12,14 @@ Releases are cut from `main`. There is no release branch.
 4. Tag with `git tag -a vX.Y.Z -m "..."`.
 5. `git push origin main --tags`.
 
+## Build the downloads
+
+`task dist` on a Mac writes the files for a GitHub release to `target/dist`: a universal macOS binary (`.tar.gz`), the desktop extension (`.mcpb`, same binary inside) and `SHA256SUMS`. It uploads nothing. Run it after the version commit, from a clean tree.
+
+The binary is signed ad hoc by default. macOS can block an ad hoc binary that was downloaded with a browser, so a public release needs a Developer ID certificate, `AGENT_BUS_SIGN_ID="Developer ID Application: ..." task dist`, and notarization, which the script doesn't do yet.
+
+In the extension, `server/launch.sh` starts the installed `agent-bus` when it is at least as new as the bundled one, and the bundled one otherwise.
+
 ## Install the binary
 
 Many MCP servers and doorbells run `~/.cargo/bin/agent-bus` at the same moment. A plain `cp` over it rewrites the running file in place. On Apple Silicon it also leaves the new binary killed at launch (exit 137) until it is re-signed, even though `codesign -v` says it is valid. So install by atomic rename and re-sign. `task install` does this through `scripts/install.sh`:
