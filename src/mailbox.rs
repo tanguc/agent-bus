@@ -326,6 +326,18 @@ pub(crate) fn write_receipts(conn: &Connection, ids: &[i64], team: &str, alias: 
 }
 
 // read-only view — does NOT advance cursor or write receipts
+// unread mail of one mailbox, without moving its cursor or writing receipts
+pub(crate) fn unread_messages(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Vec<Value>> {
+    let last = read_cursor(conn, team, alias)?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT id, task_id, sender_team, sender_alias, recipient_team, recipient_alias, type, state, body, created_at \
+         FROM messages WHERE {} ORDER BY id",
+        MAILBOX_WHERE
+    ))?;
+    let v = stmt.query_map(params![team, alias, last], row_to_msg)?.collect();
+    v
+}
+
 pub(crate) fn tool_peek(conn: &Connection, args: &Value) -> rusqlite::Result<Value> {
     let limit   = args["limit"].as_i64().unwrap_or(50).clamp(1, 1000);
     let task_id = args["task_id"].as_str();

@@ -30,6 +30,7 @@ use mcp_server::serve;
 
 mod cli;
 mod db;
+mod desktop;
 mod doctor;
 mod doorbell;
 mod events;

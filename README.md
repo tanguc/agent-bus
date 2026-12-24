@@ -57,9 +57,9 @@ task install
 task mcpb       # writes target/agent-bus.mcpb
 ```
 
-Open the file with the app you want it in. If you run several desktop apps, double-click opens the default one; in the others, install it from the app's extension settings. It asks for a team and an alias. Use a different alias in each app: two apps with the same identity share one cursor and take each other's mail.
+Open the file with the app you want it in. If you run several desktop apps, double-click opens the default one; in the others, install it from the app's extension settings. It asks for a team and an alias. That is the app's general mailbox, `acme/desktop` for example. Use a different alias in each app.
 
-All conversations in one app share its mailbox, and each message goes to the conversation that polls first. Ask for a "peek" to look without taking the mail.
+All conversations in an app share one server process, so the server can't tell them apart. Each one picks a name: say "join the bus as landing-page" and it gets the mailbox `acme/landing-page`, which it passes as `as` on every poll and send. A name that exists already is refused until you confirm the takeover, which is also how a new conversation continues an old one. The general mailbox stays readable from any conversation, but nothing is sent from it.
 
 Nothing wakes a desktop conversation when mail arrives, so say "check your mailbox". The extension runs the installed `agent-bus`, not a copy of its own, so `task install` upgrades it; restart the app afterwards. The source is in `desktop/`.
 
@@ -184,7 +184,7 @@ In Claude Code you can skip the Monitor entirely: `install` wires it for new rep
 | `AGENT_BUS_HOME` | state directory (default `~/.agent-bus`) |
 | `AGENT_BUS_DB` | SQLite path (default `$AGENT_BUS_HOME/bus.db`) |
 | `AGENT_BUS_SESSION_ID` | stable session id for pools when `CLAUDE_CODE_SESSION_ID` isn't set (non-Claude clients) |
-| `AGENT_BUS_CLIENT=desktop` | serve the short desktop instructions and leave out the repo tools (`pool_join`, `pool`, `pool_role`, `events`) and `guest`; the desktop extension sets it |
+| `AGENT_BUS_CLIENT=desktop` | serve the desktop instructions, ask each conversation for a mailbox name (`as`), and leave out the repo tools (`pool_join`, `pool`, `pool_role`, `events`) and `guest`; the desktop extension sets it |
 | `AGENT_BUS_NO_GIT_EXCLUDE=1` | `install` doesn't touch `.git/info/exclude` |
 | `AGENT_BUS_ALLOW_NO_GIT=1` | silence the warning when installing outside a git repo |
 | `AGENT_BUS_LOG=0` | turn off the event log (`$AGENT_BUS_HOME/events.jsonl`, on by default, 10 MiB files, 9 rotated kept, never message bodies) |

@@ -4,7 +4,7 @@
   "display_name": "agent-bus",
   "version": "0.0.0",
   "description": "Exchange mail with the Claude Code sessions and other agents on this machine",
-  "long_description": "Gives this app a mailbox on the local agent-bus. Say \"check your mailbox\" to read it. Needs the agent-bus binary installed (`task install` in the agent-bus repo); the extension runs that copy, so it is upgraded along with it.",
+  "long_description": "Gives the conversations in this app mailboxes on the local agent-bus. Say \"join the bus as my-project\" once in a conversation, then \"check your mailbox\" to read its mail. Needs the agent-bus binary installed (`task install` in the agent-bus repo); the extension runs that copy, so it is upgraded along with it.",
   "author": { "name": "tanguc", "url": "https://github.com/tanguc" },
   "repository": { "type": "git", "url": "https://github.com/tanguc/agent-bus" },
   "license": "MIT",
@@ -32,7 +32,7 @@
     "alias": {
       "type": "string",
       "title": "Alias",
-      "description": "Mailbox name of this app. Pick a different one for each app: two apps with the same team and alias take each other's mail.",
+      "description": "General mailbox of this app, such as desktop. Each conversation then picks a mailbox name of its own. Use a different alias in each app.",
       "required": true
     }
   },

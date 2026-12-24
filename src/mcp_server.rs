@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use rusqlite::Connection;
-use crate::{hygiene, log, mcp, pool, release, wake};
+use crate::{desktop, hygiene, log, mcp, pool, release, wake};
 use crate::identity::{alias_env, team_env, tool_create_team, tool_delete_team, tool_guest, tool_peers, tool_register, tool_rename_team, tool_unregister};
 use crate::mailbox::{tool_peek, tool_prune, tool_sync, tool_tasks};
 use crate::db::{db_path, open_db};
@@ -181,8 +181,8 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
     match method {
         "initialize" => {
             let proto = mcp::negotiate(params["protocolVersion"].as_str());
-            let instructions = if mcp::desktop_client() {
-                mcp::desktop_instructions(team, alias)
+            let instructions = if desktop::active() {
+                desktop::instructions(team, alias)
             } else {
                 mcp::instructions_for(team, alias, wake::wired_here())
             };
@@ -196,14 +196,18 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
         "notifications/initialized" | "initialized" => None,
         "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
         "tools/list" => {
-            let tools = if mcp::desktop_client() { mcp::desktop_tools(tools_list(), team, alias) } else { tools_list() };
+            let tools = if desktop::active() { desktop::tools(tools_list(), team, alias) } else { tools_list() };
             Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}))
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             pool::note_session(conn, team, alias);
-            let out  = call_tool(conn, team, alias, name, &args);
+            let out = if desktop::active() {
+                desktop::call(conn, team, alias, name, &args)
+            } else {
+                call_tool(conn, team, alias, name, &args)
+            };
             // successful guest claim rebinds this MCP process identity
             let is_guest_claim = name == "guest"
                 || (name == "register" && args["ephemeral"].as_bool().unwrap_or(false));
