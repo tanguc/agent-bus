@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use rusqlite::Connection;
-use crate::{desktop, hygiene, log, mcp, pool, release, wake};
+use crate::{desktop, hygiene, log, mcp, plugin, pool, release, wake};
 use crate::identity::{alias_env, team_env, tool_create_team, tool_delete_team, tool_guest, tool_peers, tool_register, tool_rename_team, tool_unregister};
 use crate::mailbox::{tool_peek, tool_prune, tool_sync, tool_tasks};
 use crate::db::{db_path, open_db};
@@ -183,6 +183,8 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
             let proto = mcp::negotiate(params["protocolVersion"].as_str());
             let instructions = if desktop::active() {
                 desktop::instructions(team, alias)
+            } else if plugin::active() {
+                plugin::instructions(team, alias)
             } else {
                 mcp::instructions_for(team, alias, wake::wired_here())
             };
@@ -196,26 +198,36 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
         "notifications/initialized" | "initialized" => None,
         "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
         "tools/list" => {
-            let tools = if desktop::active() { desktop::tools(tools_list(), team, alias) } else { tools_list() };
+            let tools = if desktop::active() {
+                desktop::tools(tools_list(), team, alias)
+            } else if plugin::active() {
+                plugin::tools(tools_list())
+            } else {
+                tools_list()
+            };
             Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}))
         }
         "tools/call" => {
             let name = params["name"].as_str().unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
+            if plugin::active() { plugin::follow_file(team, alias); }
             pool::note_session(conn, team, alias);
             let out = if desktop::active() {
                 desktop::call(conn, team, alias, name, &args)
+            } else if plugin::active() {
+                plugin::call(conn, team, alias, name, &args)
             } else {
                 call_tool(conn, team, alias, name, &args)
             };
-            // successful guest claim rebinds this MCP process identity
+            // a successful guest claim or plugin setup rebinds this MCP process identity
             let is_guest_claim = name == "guest"
+                || (name == "setup" && plugin::active())
                 || (name == "register" && args["ephemeral"].as_bool().unwrap_or(false));
             if is_guest_claim && out["ok"].as_bool().unwrap_or(false) {
                 if let (Some(t), Some(a)) = (out["team"].as_str(), out["alias"].as_str()) {
                     *team = t.to_string();
                     *alias = a.to_string();
-                    eprintln!("[agent-bus] guest claim rebind -> {}/{}", team, alias);
+                    eprintln!("[agent-bus] identity rebind -> {}/{}", team, alias);
                 }
             }
             let is_err = !out["ok"].as_bool().unwrap_or(true);
@@ -237,6 +249,11 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
 pub(crate) fn serve() {
     let mut team = team_env();
     let mut alias = alias_env();
+    if plugin::active() {
+        plugin::enter_project();
+        (team, alias) = plugin::unnamed();
+        plugin::follow_file(&mut team, &mut alias);
+    }
     let conn = open_db();
     eprintln!("[agent-bus] serve {}/{} db={}", team, alias, db_path().display());
     let me = release::ProcInfo::current("serve", &format!("{}/{}", team, alias));

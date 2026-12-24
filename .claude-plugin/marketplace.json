@@ -1,0 +1,12 @@
+{
+  "name": "agent-bus",
+  "description": "Mail between the Claude sessions and agents on your machine",
+  "owner": { "name": "tanguc", "url": "https://github.com/tanguc" },
+  "plugins": [
+    {
+      "name": "agent-bus",
+      "source": "./plugin",
+      "description": "Let your Claude Code sessions send each other messages and wake up when one arrives"
+    }
+  ]
+}

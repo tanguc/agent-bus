@@ -6,7 +6,7 @@ Release, install, rollout and maintenance procedures.
 
 Releases are cut from `main`. There is no release branch.
 
-1. Bump `version` in `Cargo.toml`.
+1. Bump `version` in `Cargo.toml` and in `plugin/.claude-plugin/plugin.json` (a test compares them; plugin users only get an update when it changes).
 2. Commit, then `task install` (runs the tests, builds and installs, below). Build from a clean tree, otherwise `agent-bus version` reports `-dirty`.
 3. Check `agent-bus version`, and `agent-bus doctor` for processes still on the old build (`procs_stale`, `procs_outdated`).
 4. Tag with `git tag -a vX.Y.Z -m "..."`.
@@ -19,6 +19,12 @@ Releases are cut from `main`. There is no release branch.
 The binary is signed ad hoc by default. macOS can block an ad hoc binary that was downloaded with a browser, so a public release needs a Developer ID certificate, `AGENT_BUS_SIGN_ID="Developer ID Application: ..." task dist`, and notarization, which the script doesn't do yet.
 
 In the extension, `server/launch.sh` starts the installed `agent-bus` when it is at least as new as the bundled one, and the bundled one otherwise.
+
+### Publish them
+
+1. Run `task dist` on the tagged commit and create the GitHub release `v<version>` with the three files.
+2. Put the version and the `.tar.gz` checksum in `plugin/release.env` (`VERSION`, `SHA256_MACOS`), commit and push. From then on the plugin downloads that binary where agent-bus isn't installed. The checksum has to come after the build, so `VERSION` can be behind the plugin's own version, but never below `MIN_VERSION`.
+3. Raise `MIN_VERSION` only when the plugin files need something new from the binary.
 
 ## Install the binary
 

@@ -325,7 +325,17 @@ pub(crate) fn write_receipts(conn: &Connection, ids: &[i64], team: &str, alias: 
     Ok(())
 }
 
-// read-only view — does NOT advance cursor or write receipts
+// cursors start at 0, which delivers every broadcast the bus ever carried to a new
+// mailbox. start from now, or from the first message somebody already sent to the name
+pub(crate) fn start_cursor(conn: &Connection, team: &str, alias: &str) {
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO cursors(team, alias, last_id) VALUES(?1, ?2, COALESCE(
+           (SELECT MIN(id) - 1 FROM messages WHERE recipient_team=?1 AND recipient_alias=?2),
+           (SELECT MAX(id) FROM messages), 0))",
+        params![team, alias],
+    );
+}
+
 // unread mail of one mailbox, without moving its cursor or writing receipts
 pub(crate) fn unread_messages(conn: &Connection, team: &str, alias: &str) -> rusqlite::Result<Vec<Value>> {
     let last = read_cursor(conn, team, alias)?;
@@ -338,6 +348,7 @@ pub(crate) fn unread_messages(conn: &Connection, team: &str, alias: &str) -> rus
     v
 }
 
+// read-only view — does NOT advance cursor or write receipts
 pub(crate) fn tool_peek(conn: &Connection, args: &Value) -> rusqlite::Result<Value> {
     let limit   = args["limit"].as_i64().unwrap_or(50).clamp(1, 1000);
     let task_id = args["task_id"].as_str();

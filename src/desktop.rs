@@ -6,7 +6,7 @@
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use crate::identity::{list_aliases, peer_exists};
-use crate::mailbox::{unread_count, unread_messages};
+use crate::mailbox::{start_cursor, unread_count, unread_messages};
 use crate::{log, mcp_server, pool};
 
 // the app has no Monitor, hooks or repo session, so nothing there can wake it on mail
@@ -164,14 +164,7 @@ fn register(conn: &Connection, team: &str, alias: &str, name: &str, args: &Value
     let mut out = mcp_server::call_tool(conn, team, name, "register", &json!({"card": args["card"]}));
     if !out["ok"].as_bool().unwrap_or(false) { return out; }
     if !exists {
-        // cursors start at 0, which would deliver every broadcast the bus ever carried.
-        // start from now, or from the first message somebody already sent to this name
-        let _ = conn.execute(
-            "INSERT OR IGNORE INTO cursors(team, alias, last_id) VALUES(?1, ?2, COALESCE(
-               (SELECT MIN(id) - 1 FROM messages WHERE recipient_team=?1 AND recipient_alias=?2),
-               (SELECT MAX(id) FROM messages), 0))",
-            params![team, name],
-        );
+        start_cursor(conn, team, name);
     }
     out["next"] = json!([
         format!("pass as='{}' to every poll and send of this conversation", name),

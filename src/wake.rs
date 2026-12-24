@@ -188,6 +188,11 @@ fn sweep_stale() {
 
 pub(crate) fn cli_wait(flags: &HashMap<String, String>) {
     let input = read_input();
+    if crate::plugin::active() {
+        crate::plugin::enter_project();
+        // the repo is wired on its own: its hooks do the waking
+        if crate::plugin::stands_down() || repo_hooks_here() { return; }
+    }
     let (team, alias) = (cli_team(flags), cli_alias(flags));
     // a hook in a repo that lost its identity must stay silent, not wake anyone
     if is_guest_team(&team) || team.is_empty() || alias.is_empty() || (team == "default" && alias == "cli") {
@@ -315,6 +320,12 @@ pub(crate) fn wired(repo: &Path, team: &str, alias: &str) -> Wired {
 // any wait hook in the repo, whatever identity it carries: the MCP server serves the
 // wake protocol instead of the Monitor one
 pub(crate) fn wired_here() -> bool {
+    // the plugin brings its own wait hooks
+    if crate::plugin::active() { return true; }
+    repo_hooks_here()
+}
+
+pub(crate) fn repo_hooks_here() -> bool {
     let cwd = std::env::current_dir().unwrap_or_default();
     let root: Value = fs::read_to_string(settings_path(&cwd)).ok()
         .and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));

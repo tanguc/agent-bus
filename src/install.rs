@@ -428,6 +428,11 @@ pub(crate) fn is_git_ignored(dir: &Path, file: &str) -> bool {
 
 // keep agent config out of the enclosing repo without touching the tracked .gitignore
 pub(crate) fn add_git_excludes(target: &Path) {
+    // CLAUDE.md is the user's own file — only our generated artifacts get excluded
+    exclude_from_git(target, &[".mcp.json", "CLAUDE.local.md", ".claude/", crate::identity::AGENT_FILE]);
+}
+
+pub(crate) fn exclude_from_git(target: &Path, names: &[&str]) {
     let Some(root) = find_git_root(target) else { return };
     let Some(excl) = git_exclude_path(&root) else { return };
 
@@ -436,13 +441,7 @@ pub(crate) fn add_git_excludes(target: &Path) {
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let pfx = if prefix.is_empty() { String::new() } else { format!("{}/", prefix) };
-    // CLAUDE.md is the user's own file — only our generated artifacts get excluded
-    let entries = [
-        format!("/{}.mcp.json", pfx),
-        format!("/{}CLAUDE.local.md", pfx),
-        format!("/{}.claude/", pfx),
-        format!("/{}{}", pfx, crate::identity::AGENT_FILE),
-    ];
+    let entries: Vec<String> = names.iter().map(|n| format!("/{}{}", pfx, n)).collect();
 
     let existing = fs::read_to_string(&excl).unwrap_or_default();
 

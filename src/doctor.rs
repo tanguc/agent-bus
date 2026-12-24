@@ -17,6 +17,16 @@ pub(crate) fn cli_doctor(flags: &HashMap<String, String>) {
     // do nothing in projects that aren't agent-bus repos
     if flags.contains_key("quiet") && !is_agentbus_repo(&cwd) { return; }
 
+    // a project named through the Claude Code plugin has no wiring of its own to check.
+    // naming an identity asks for the full wiring, which takes over from the plugin
+    if crate::plugin::owns(&cwd) && !flags.contains_key("team") {
+        if !flags.contains_key("quiet") {
+            let (t, a) = file_identity(&cwd).unwrap_or_default();
+            println!("{}/{}: set up by the agent-bus plugin for Claude Code, nothing to check here", t, a);
+        }
+        return;
+    }
+
     let mut checks: Vec<Value> = vec![];
     let mut all_ok = true;
 

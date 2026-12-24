@@ -1,0 +1,25 @@
+{
+  "name": "agent-bus",
+  "version": "0.2.34",
+  "description": "Let your Claude Code sessions send each other messages and wake up when one arrives",
+  "author": {
+    "name": "tanguc",
+    "url": "https://github.com/tanguc"
+  },
+  "homepage": "https://github.com/tanguc/agent-bus",
+  "repository": "https://github.com/tanguc/agent-bus",
+  "license": "MIT",
+  "keywords": [
+    "mcp",
+    "agents",
+    "messages",
+    "coordination"
+  ],
+  "icon": "./icon.png",
+  "network": {
+    "hosts": [
+      "github.com",
+      "release-assets.githubusercontent.com"
+    ]
+  }
+}
