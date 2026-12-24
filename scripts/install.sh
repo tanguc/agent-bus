@@ -28,7 +28,10 @@ fi
 mkdir -p "$(dirname "$dest")"
 cp "$src" "$dest.new"
 if [ "$(uname -s)" = "Darwin" ]; then
-  codesign --force --sign - "$dest.new"
+  # macOS ties permissions (chat-wake needs Accessibility) to the signature, so an update
+  # keeps the certificate of the copy it replaces. AGENT_BUS_SIGN_ID sets it the first time
+  sign="${AGENT_BUS_SIGN_ID:-$(codesign -dvv "$dest" 2>&1 | sed -n 's/^Authority=//p' | head -1)}"
+  codesign --force --identifier io.github.tanguc.agent-bus --sign "${sign:--}" "$dest.new"
 fi
 # a copy that won't launch must not replace a working one
 "$dest.new" version >/dev/null

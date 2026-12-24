@@ -7,6 +7,8 @@ type Ref = *const c_void;
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> u8;
+    fn AXIsProcessTrustedWithOptions(options: Ref) -> u8;
+    static kAXTrustedCheckOptionPrompt: Ref;
     fn AXUIElementCreateApplication(pid: i32) -> Ref;
     fn AXUIElementCopyAttributeValue(e: Ref, name: Ref, out: *mut Ref) -> i32;
     fn AXUIElementSetAttributeValue(e: Ref, name: Ref, value: Ref) -> i32;
@@ -19,6 +21,9 @@ extern "C" {
 extern "C" {
     static kCFBooleanTrue: Ref;
     static kCFBooleanFalse: Ref;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFDictionaryCreate(alloc: Ref, keys: *const Ref, values: *const Ref, n: isize, kc: Ref, vc: Ref) -> Ref;
     fn CFRetain(r: Ref) -> Ref;
     fn CFRelease(r: Ref);
     fn CFGetTypeID(r: Ref) -> usize;
@@ -71,6 +76,15 @@ unsafe fn rust_string(r: Ref) -> String {
 
 pub(crate) fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
+}
+
+// macOS shows its own dialog and adds this program to the Accessibility list
+pub(crate) fn ask_permission() {
+    unsafe {
+        let d = Cf::own(CFDictionaryCreate(std::ptr::null(), &kAXTrustedCheckOptionPrompt, &kCFBooleanTrue, 1,
+            &kCFTypeDictionaryKeyCallBacks as *const c_void, &kCFTypeDictionaryValueCallBacks as *const c_void));
+        if let Some(d) = d { AXIsProcessTrustedWithOptions(d.0); }
+    }
 }
 
 pub(crate) struct Element(Cf);

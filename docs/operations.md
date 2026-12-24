@@ -32,9 +32,11 @@ Many MCP servers and doorbells run `~/.cargo/bin/agent-bus` at the same moment. 
 
 ```sh
 cp target/release/agent-bus ~/.cargo/bin/agent-bus.new
-codesign --force --sign - ~/.cargo/bin/agent-bus.new
+codesign --force --identifier io.github.tanguc.agent-bus --sign - ~/.cargo/bin/agent-bus.new
 mv -f ~/.cargo/bin/agent-bus.new ~/.cargo/bin/agent-bus
 ```
+
+The script signs with the certificate of the copy it replaces, or with `AGENT_BUS_SIGN_ID`, and ad hoc when there is neither. macOS ties the accessibility permission of [chat-wake](desktop.md#wake-a-chat-on-new-mail-macos) to it.
 
 The rename gives the new file a new inode, so running processes keep the old one untouched. `task install -- /tmp/x/agent-bus` installs somewhere else, to test the procedure.
 

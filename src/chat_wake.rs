@@ -16,10 +16,31 @@ const CODE_TTL_MS: i64 = 30 * 60_000;
 const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
 const PER_HOUR: usize = 10;
+
+// message box, stop and send labels of claude.ai in every language it ships, taken from
+// the app's own translations. a label that changed isn't found, and nothing is sent
+const LABELS: &[(&str, &str, &[&str])] = &[
+    ("Write your prompt to Claude", "Stop response", &["Send message"]),
+    ("Prompt an Claude schreiben", "Antwort stoppen", &["Nachricht senden"]),
+    ("Escribe tu mensaje para Claude", "Detener respuesta", &["Enviar mensaje"]),
+    ("Escriba su consulta para Claude", "Detener respuesta", &["Enviar mensaje"]),
+    ("Écrivez votre requête à Claude", "Arrêter la réponse", &["Envoyer le message", "Envoyer un message"]),
+    ("Claude को अपना प्रॉम्प्ट लिखें", "जवाब को रोकें", &["संदेश भेजें", "मैसेज भेजें"]),
+    ("Tulis prompt Anda ke Claude", "Hentikan respons", &["Kirim pesan"]),
+    ("Scrivi il tuo prompt per Claude", "Interrompi la risposta", &["Invia messaggio"]),
+    ("Claude へのプロンプトを入力してください", "応答を停止", &["メッセージを送信"]),
+    ("Claude에게 프롬프트를 입력하세요.", "응답 중지", &["메시지 보내기"]),
+    ("Escreva as instruções para o Claude", "Interromper resposta", &["Enviar mensagem"]),
+];
+
+fn is_box(l: &str) -> bool { LABELS.iter().any(|(b, _, _)| *b == l) }
+fn is_stop(l: &str) -> bool { LABELS.iter().any(|(_, s, _)| *s == l) }
+fn is_send(l: &str) -> bool { LABELS.iter().any(|(_, _, s)| s.contains(&l)) }
 const NOTIFY_AFTER_MS: i64 = 20_000;
 
 fn dir() -> PathBuf { bus_home().join("chat-wake") }
 fn codes_dir() -> PathBuf { dir().join("codes") }
+fn state_path() -> PathBuf { dir().join("state") }
 fn links_path() -> PathBuf { dir().join("links.json") }
 
 fn links() -> HashMap<String, String> {
@@ -45,7 +66,7 @@ fn codes() -> HashMap<String, String> {
 // what a conversation has to write so its chat can be found, None when it is linked
 // already or no watcher runs. `again` links a mailbox that moved to another chat
 pub(crate) fn offer(team: &str, alias: &str, again: bool) -> Option<String> {
-    if !running() { return None; }
+    if !ready() { return None; }
     let mailbox = format!("{}/{}", team, alias);
     if !again && links().contains_key(&mailbox) { return None; }
     let code = match codes().into_iter().find(|(_, m)| *m == mailbox) {
@@ -121,6 +142,8 @@ mod os {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
+    const NO_PERMISSION: &str = "waiting for accessibility permission";
+
     fn nap(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
 
     // held for the life of the watcher; the file also carries its pid
@@ -185,14 +208,12 @@ mod os {
     }
 
     impl Page {
-        // busy and ready are read from the English labels; in another language the send
-        // button isn't found and nothing is sent
-        fn button(&self, prefix: &str) -> bool {
+        fn button(&self, is: fn(&str) -> bool) -> bool {
             !all(&self.page, &|role, e| {
                 if role != "AXButton" { return false; }
                 let d = e.text("AXDescription");
                 let l = if d.is_empty() { e.text("AXTitle") } else { d };
-                l.to_lowercase().starts_with(prefix)
+                is(l.trim())
             }).is_empty()
         }
 
@@ -201,8 +222,8 @@ mod os {
         }
 
         fn wake(&self, line: &str) -> Result<(), &'static str> {
-            if self.button("stop") { return Err("claude is busy in that chat"); }
-            let boxes = all(&self.page, &|role, e| role == "AXTextArea" && e.text("AXDescription").to_lowercase().contains("prompt"));
+            if self.button(is_stop) { return Err("claude is busy in that chat"); }
+            let boxes = all(&self.page, &|role, e| role == "AXTextArea" && is_box(e.text("AXDescription").trim()));
             let [input] = boxes.as_slice() else { return Err("the message box was not found") };
             let value = || input.text("AXValue").trim().to_string();
             if !value().is_empty() { return Err("there is a draft in the message box"); }
@@ -217,7 +238,7 @@ mod os {
             input.set_flag("AXFocused", true);
             nap(300);
             // Return goes out only while the box holds exactly our line
-            if value() == line && input.flag("AXFocused") && self.button("send") && !self.button("stop") {
+            if value() == line && input.flag("AXFocused") && self.button(is_send) && !self.button(is_stop) {
                 ax::press_return(self.pid);
                 for _ in 0..12 {
                     nap(250);
@@ -236,11 +257,50 @@ mod os {
             .stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 
-    // tests send a harmless line to a real chat
+    // debug builds can send a harmless line to a real chat. a release build can't: it holds
+    // the accessibility permission, and the line must not be anybody else's choice
     fn line() -> String {
-        std::env::var("AGENT_BUS_CHAT_WAKE_LINE").ok()
-            .filter(|_| std::env::var("AGENT_BUS_ALLOW_DEV").map(|v| v == "1").unwrap_or(false))
-            .unwrap_or_else(|| LINE.into())
+        if cfg!(debug_assertions) {
+            if let Ok(l) = std::env::var("AGENT_BUS_CHAT_WAKE_LINE") { return l; }
+        }
+        LINE.into()
+    }
+
+    fn set_state(s: &str) { let _ = fs::write(state_path(), s); }
+
+    const AGENT: &str = "io.github.tanguc.agent-bus.chat-wake";
+
+    fn agent_path() -> PathBuf {
+        crate::db::home_dir().join("Library/LaunchAgents").join(format!("{}.plist", AGENT))
+    }
+
+    fn launchctl(args: &[&str]) -> bool {
+        Command::new("/bin/launchctl").args(args).stdout(Stdio::null()).stderr(Stdio::null())
+            .status().map(|s| s.success()).unwrap_or(false)
+    }
+
+    fn domain() -> String { format!("gui/{}", unsafe { libc::getuid() }) }
+
+    // macOS ties the permission to the signature. an ad hoc one changes with every build,
+    // and the permission would be gone after each update
+    fn stable_signature(exe: &std::path::Path) -> bool {
+        let out = Command::new("/usr/bin/codesign").args(["-d", "-r-"]).arg(exe).output();
+        out.map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("certificate")).unwrap_or(false)
+    }
+
+    pub(super) fn plist(exe: &str, log: &str, home: Option<&str>) -> String {
+        let x = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+        let env = home.map(|h| format!("\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>AGENT_BUS_HOME</key>\n\t\t<string>{}</string>\n\t</dict>\n", x(h))).unwrap_or_default();
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>chat-wake</string>\n\t\t<string>run</string>\n\t</array>\n{}\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ProcessType</key>\n\t<string>Background</string>\n\t<key>StandardErrorPath</key>\n\t<string>{}</string>\n</dict>\n</plist>\n",
+            AGENT, x(exe), env, x(log))
+    }
+
+    fn start_agent(exe: &std::path::Path) -> std::io::Result<()> {
+        let p = agent_path();
+        if let Some(d) = p.parent() { fs::create_dir_all(d)?; }
+        let home = std::env::var("AGENT_BUS_HOME").ok().filter(|h| !h.is_empty());
+        fs::write(&p, plist(&exe.to_string_lossy(), &dir().join("log").to_string_lossy(), home.as_deref()))?;
+        if launchctl(&["bootstrap", &domain(), &p.to_string_lossy()]) { Ok(()) } else { Err(std::io::Error::other("launchctl refused it")) }
     }
 
     fn say(s: &str) { eprintln!("{} {}", now_ms() / 1000, s); }
@@ -266,7 +326,15 @@ mod os {
         use std::io::Write;
         let _ = held.set_len(0);
         let _ = write!(held, "{}", std::process::id());
-        if !ax::trusted() { eprintln!("error: no accessibility permission"); std::process::exit(1); }
+        if !ax::trusted() {
+            // one dialog per `on`, not one per restart
+            if state() != NO_PERMISSION { ax::ask_permission(); say(NO_PERMISSION); }
+            set_state(NO_PERMISSION);
+            for _ in 0..100 { nap(3000); if ax::trusted() { break; } }
+            // launchd starts a new process, which reads the permission afresh
+            if !ax::trusted() { std::process::exit(1); }
+        }
+        set_state(WATCHING);
         let conn = crate::db::open_db();
         let exe = std::env::current_exe().unwrap_or_else(|_| release::installed_exe().into());
         let start = release::stamp(&exe);
@@ -336,7 +404,11 @@ mod os {
     }
 
     fn stop() -> bool {
-        if !running() { return false; }
+        if agent_path().exists() {
+            launchctl(&["bootout", &format!("{}/{}", domain(), AGENT)]);
+            let _ = fs::remove_file(agent_path());
+        }
+        if !running() { return true; }
         // only the lock holder's pid is in the file, and the lock is held
         let pid = fs::read_to_string(dir().join("lock")).ok().and_then(|s| s.trim().parse::<i32>().ok()).unwrap_or(0);
         if pid > 1 { unsafe { libc::kill(pid, libc::SIGTERM) }; }
@@ -349,25 +421,36 @@ mod os {
         match action {
             "run" => return run(),
             "on" => {
-                if !ax::trusted() { permission_hint(); }
-                if !running() {
-                    let _ = fs::create_dir_all(dir());
-                    let log = fs::File::create(dir().join("log")).expect("chat-wake log");
-                    let mut cmd = Command::new(std::env::current_exe().unwrap_or_else(|_| release::installed_exe().into()));
+                let exe = std::env::current_exe().unwrap_or_else(|_| release::installed_exe().into());
+                let own = stable_signature(&exe);
+                if !own && !ax::trusted() { permission_hint(); }
+                if !stop() { eprintln!("error: the running watcher did not stop"); std::process::exit(1); }
+                let _ = fs::create_dir_all(dir());
+                let _ = fs::remove_file(state_path());
+                let log = fs::File::create(dir().join("log")).expect("chat-wake log");
+                let started = if own { start_agent(&exe) } else {
+                    let mut cmd = Command::new(&exe);
                     cmd.args(["chat-wake", "run"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(log).current_dir("/");
                     // outlive the terminal tab
                     unsafe { cmd.pre_exec(|| { libc::setsid(); Ok(()) }) };
-                    if let Err(e) = cmd.spawn() { eprintln!("error: could not start the watcher: {}", e); std::process::exit(1); }
-                    for _ in 0..30 { if running() { break; } nap(100); }
-                }
+                    cmd.spawn().map(|_| ())
+                };
+                if let Err(e) = started { eprintln!("error: could not start the watcher: {}", e); std::process::exit(1); }
+                for _ in 0..50 { if running() && !state().is_empty() { break; } nap(100); }
             }
             "off" => { stop(); }
             "status" => {}
             other => { eprintln!("error: unknown action `{}` (on, off or status)", other); std::process::exit(2); }
         }
-        let (on, l) = (running(), links());
-        if as_json { println!("{}", json!({"running": on, "permission": ax::trusted(), "links": l})); return; }
-        println!("chat-wake {}", if on { "on: new mail wakes the linked chats while they are open on screen" } else { "off: run 'agent-bus chat-wake on'; needed again after a restart of the Mac" });
+        let (on, l, at_login) = (running(), links(), agent_path().exists());
+        let permission = on && state() == WATCHING;
+        if as_json { println!("{}", json!({"running": on, "permission": permission, "at_login": at_login, "links": l})); return; }
+        println!("chat-wake {}", match (on, permission) {
+            (true, true) => "on: new mail wakes the linked chats while they are open on screen",
+            (true, false) => "waits for permission: turn on agent-bus in System Settings > Privacy & Security > Accessibility",
+            _ => "off: run 'agent-bus chat-wake on'",
+        });
+        if on { println!("  {}", if at_login { "starts by itself at login" } else { "run 'agent-bus chat-wake on' again after a restart of the Mac (docs/desktop.md)" }); }
         let mut names: Vec<_> = l.keys().collect();
         names.sort();
         for n in names { println!("  {}", n); }
@@ -377,7 +460,11 @@ mod os {
     }
 }
 
-pub(crate) fn running() -> bool { os::running() }
+const WATCHING: &str = "watching";
+
+fn state() -> String { fs::read_to_string(state_path()).unwrap_or_default() }
+
+fn ready() -> bool { os::running() && state() == WATCHING }
 
 pub(crate) fn cli_chat_wake(flags: &HashMap<String, String>, pos: &[String]) {
     os::cli(pos.first().map(|s| s.as_str()).unwrap_or("status"), flags.contains_key("json"));
@@ -419,6 +506,24 @@ mod tests {
         assert!(c.should_notify(5, 1_000 + NOTIFY_AFTER_MS));
         assert!(!c.should_notify(5, 900_000));
         assert!(c.should_notify(6, 900_000));
+    }
+
+    #[test]
+    fn labels_match_whole_and_in_every_language() {
+        assert_eq!(LABELS.len(), 11);
+        assert!(is_stop("Arrêter la réponse") && is_send("Envoyer un message") && is_box("Écrivez votre requête à Claude"));
+        assert!(!is_stop("Stop task") && !is_send("Send feedback") && !is_box(""));
+        for (b, s, send) in LABELS { assert!(!is_send(s) && !is_stop(b) && send.iter().all(|x| !is_stop(x))); }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn the_launch_agent_is_a_valid_plist() {
+        let d = std::env::temp_dir().join(format!("abagent-{}.plist", std::process::id()));
+        fs::write(&d, os::plist("/x/a & b/agent-bus", "/x/<log>", Some("/x/home"))).unwrap();
+        let ok = std::process::Command::new("/usr/bin/plutil").arg("-lint").arg(&d).output().unwrap();
+        fs::remove_file(&d).unwrap();
+        assert!(ok.status.success(), "{}", String::from_utf8_lossy(&ok.stdout));
     }
 
     #[test]

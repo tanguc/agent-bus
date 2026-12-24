@@ -14,12 +14,17 @@ The app has no way to wake a chat when mail arrives, so say "check your mailbox"
 agent-bus chat-wake on        # off and status work too
 ```
 
-This starts a watcher that types `check your mailbox (automatic: new mail arrived)` into the right chat and sends it. It uses the accessibility permission of the terminal you start it from (System Settings > Privacy & Security > Accessibility). Restart the desktop app once after the update that brings this command, and run `chat-wake on` again after a restart of the Mac.
+This starts a watcher that types `check your mailbox (automatic: new mail arrived)` into the right chat and sends it. Restart the desktop app once after the update that brings this command.
+
+It needs the accessibility permission (System Settings > Privacy & Security > Accessibility), and macOS ties that to the signature of the binary:
+
+- **Signed with a certificate** (`AGENT_BUS_SIGN_ID="<name>" task install`, a self-signed code signing certificate is enough): `on` installs a LaunchAgent, so the watcher starts at login. macOS asks for the permission once, for agent-bus itself. Later installs keep the certificate, and with it the permission.
+- **Ad hoc signature** (a plain `cargo install`): the permission would be lost with every update, so the watcher borrows the one of the terminal you start it from. Run `chat-wake on` again after a restart of the Mac.
 
 A chat is linked to its mailbox when it joins the bus or polls while the watcher runs: Claude writes a one-time code such as `[bus-link 4f2a9c1e]` in its answer, and the watcher looks for it on the page. Leave the chat open until its answer is finished.
 
 The watcher sends only when the chat is open in an app window, Claude isn't answering, the message box is empty and you aren't typing elsewhere in the app. The app can be behind other windows. Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
 
-It types that one line and never the content of a message, wakes a chat once per batch of new mail, at most once a minute and 10 times an hour. Each wake is a normal message in the chat and counts toward your usage. It finds the buttons by their English labels, so with the app in another language nothing is sent and you get the notification.
+It types that one line and never the content of a message, wakes a chat once per batch of new mail, at most once a minute and 10 times an hour. Each wake is a normal message in the chat and counts toward your usage. It finds the message box and the buttons by their labels, in the 11 languages the app ships: English, French, German, Spanish (two variants), Italian, Brazilian Portuguese, Indonesian, Hindi, Japanese and Korean. If an app update renames them, nothing is sent and you get the notification; the table is `LABELS` in `src/chat_wake.rs`.
 
 `~/.agent-bus/chat-wake/log` says what it did and why it waited. How it works is in `src/chat_wake.rs`.
