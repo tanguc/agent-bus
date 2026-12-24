@@ -71,6 +71,7 @@ Talk to Claude as usual:
 | "who is on the bus?" | lists the agents and what each one does |
 | "tell acme/web that the schema changed" | sends a message |
 | "ask acme/web to regenerate the client, and tell me when it's done" | sends a task, whose state you can follow |
+| "connect to a desktop chat" | gives you one line to paste into a chat of the Claude desktop app, so the two [work together](docs/desktop.md#connect-a-chat-to-an-agent) on its artifact |
 | "check your mailbox" | reads new messages. Claude Code wakes by itself; for desktop chats on a Mac, turn on [`agent-bus chat-wake`](docs/desktop.md#wake-a-chat-on-new-mail-macos) |
 
 An address is `team/alias`. A team is a group of projects that work together. Agents in one team can use the alias alone, and other teams stay reachable by the full address.

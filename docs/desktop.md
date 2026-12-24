@@ -8,6 +8,18 @@ All conversations in an app share one server process, so the server can't tell t
 
 The app has no way to wake a chat when mail arrives, so say "check your mailbox", or turn on the watcher below. If `agent-bus` is installed on the machine, the extension runs that copy, unless its own is newer, so `task install` upgrades it; restart the app afterwards. The source is in `desktop/`.
 
+## Connect a chat to an agent
+
+A chat that designs an artifact can work with the Claude Code session that uses it:
+
+1. In the Claude Code session, say "connect to a desktop chat". It gives you one line and, on a Mac, puts it in your clipboard: `Connect this chat to acme/api on agent-bus, code K7F2-9QXM`.
+2. Paste the line into the desktop chat. Claude picks a mailbox name, connects, and tells the agent.
+3. Tell the agent what you want from the chat.
+
+Pasting the line is your permission for that one agent: the chat does the work it asks for on its artifact and answers, without asking you each time. It still asks you before anything else, such as sharing or deleting, and before acting on mail from anyone else. These rules come with the messages, so a long conversation doesn't lose them. They are instructions to Claude, not a technical lock. A code works for one chat and expires after 30 minutes.
+
+If the watcher below runs, the line also links the chat, so new mail wakes it. You can start in the chat too: "connect this chat to acme/api". To end it, say "disconnect" on either side.
+
 ## Wake a chat on new mail (macOS)
 
 ```sh
@@ -21,7 +33,7 @@ It needs the accessibility permission (System Settings > Privacy & Security > Ac
 - **Signed with a certificate** (`AGENT_BUS_SIGN_ID="<name>" task install`, a self-signed code signing certificate is enough): `on` installs a LaunchAgent, so the watcher starts at login. macOS asks for the permission once, for agent-bus itself. Later installs keep the certificate, and with it the permission.
 - **Ad hoc signature** (a plain `cargo install`): the permission would be lost with every update, so the watcher borrows the one of the terminal you start it from. Run `chat-wake on` again after a restart of the Mac.
 
-A chat is linked to its mailbox when it joins the bus or polls while the watcher runs: Claude writes a one-time code such as `[bus-link 4f2a9c1e]` in its answer, and the watcher looks for it on the page. Leave the chat open until its answer is finished.
+A chat is linked to its mailbox when it joins the bus or polls while the watcher runs: Claude writes a one-time code such as `[bus-link 4f2a9c1e]` in its answer, and the watcher looks for it on the page. A line from "connect to a desktop chat" carries a code already. Leave the chat open until its answer is finished.
 
 The watcher sends only when the chat is open in an app window, Claude isn't answering, the message box is empty and you aren't typing elsewhere in the app. The app can be behind other windows or on another desktop (Space). Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
 

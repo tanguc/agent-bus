@@ -81,6 +81,8 @@ Every command accepts `--help`, and most print the raw JSON object with `--json`
 | `pool_join(name?)` | join this repo's pool; returns your name, role and the doorbells to arm |
 | `pool()` | pool members, roles, current master |
 | `pool_role(action, to?, note?)` | `take`, `give` or `release` the master role; only when the user asks |
+| `connect_chat(remove?)` | get the line that connects a chat of the Claude desktop app to this agent, or end a connection |
+| `connect(as, card?, agent?, code?, takeover?, remove?)` | desktop app only: connect this conversation to one agent |
 | `setup(as, team?, card, takeover?, rename?)` | plugin only: give this project its address |
 | `help(topic?)` | built-in manual (`pools`) |
 

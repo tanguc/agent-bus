@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use rusqlite::Connection;
-use crate::{desktop, hygiene, log, mcp, plugin, pool, release, wake};
+use crate::{desktop, hygiene, log, mcp, pair, plugin, pool, release, wake};
 use crate::identity::{alias_env, team_env, tool_create_team, tool_delete_team, tool_guest, tool_peers, tool_register, tool_rename_team, tool_unregister};
 use crate::mailbox::{tool_peek, tool_prune, tool_sync, tool_tasks};
 use crate::db::{db_path, open_db};
@@ -34,6 +34,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
         "peers"             => tool_peers(conn, team, args),
         "prune"             => tool_prune(conn, args),
         "unregister"        => tool_unregister(conn, team, alias, args),
+        "connect_chat"      => pair::tool_connect_chat(conn, team, alias, args),
         "sync"              => tool_sync(conn, args["fix"].as_bool().unwrap_or(false)),
         "create-team"       => tool_create_team(conn, args["name"].as_str().unwrap_or("")),
         "delete-team"       => tool_delete_team(conn, args["name"].as_str().unwrap_or(""), args["force"].as_bool().unwrap_or(false)),
@@ -60,6 +61,13 @@ pub(crate) fn tools_list() -> Value {
                 "ephemeral": {"type":"boolean","description":"if true, claim a tmp/ guest mailbox (same as the guest tool)"},
                 "as": {"type":"string","description":"optional guest alias suggestion when ephemeral=true"},
                 "ttl": {"type":"integer","description":"guest TTL hours when ephemeral=true (default 4, max 168)"}
+            }}
+        },
+        {
+            "name": "connect_chat",
+            "description": "Connect this session's project with a chat of the Claude desktop app, such as one that designs an artifact, so the two can work together. Only when the user asks for it (\"connect to a desktop chat\"). Returns one line the user pastes into that chat; the chat then writes to you. remove: address of a connected chat, to end it.",
+            "inputSchema": {"type":"object","properties":{
+                "remove": {"type":"string","description":"team/alias of a connected chat to disconnect"}
             }}
         },
         {
@@ -212,13 +220,14 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             if plugin::active() { plugin::follow_file(team, alias); }
             pool::note_session(conn, team, alias);
-            let out = if desktop::active() {
+            let mut out = if desktop::active() {
                 desktop::call(conn, team, alias, name, &args)
             } else if plugin::active() {
                 plugin::call(conn, team, alias, name, &args)
             } else {
                 call_tool(conn, team, alias, name, &args)
             };
+            if !desktop::active() { pair::annotate_agent(conn, team, alias, name, &mut out); }
             // a successful guest claim or plugin setup rebinds this MCP process identity
             let is_guest_claim = name == "guest"
                 || (name == "setup" && plugin::active())
@@ -290,7 +299,7 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["name"], "agent-bus");
         assert!(handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let resp = handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 14);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 15);
     }
 
     #[test]

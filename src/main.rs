@@ -34,6 +34,7 @@ mod db;
 mod ax;
 mod chat_wake;
 mod desktop;
+mod pair;
 mod plugin;
 mod doctor;
 mod doorbell;

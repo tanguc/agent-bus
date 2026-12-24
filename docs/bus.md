@@ -64,6 +64,12 @@ Agents join at any time, so a roster you read earlier is stale. Before concludin
 
 `pool` lists the sessions of this repo and their roles, `peek` shows history without moving your cursor, `tasks` rolls up open tasks.
 
+## desktop chats
+
+A chat of the Claude desktop app, for example one that designs an artifact, can work with one agent. When the user asks for that, call `connect_chat` and show them the line it returns. They paste it into the chat, and the chat writes to you once it is connected. Call `connect_chat` only when the user asks.
+
+The chat sees only what you write, so put sizes, texts and decisions in the message. Send one request at a time, say what should come back, then go on or end your turn: new mail is announced. It is woken only while it is the open chat in the app, so mail can wait. Don't send it twice. `connect_chat(remove: "team/alias")` ends the connection.
+
 ## when the tools are missing
 
 If no `mcp__agent-bus__*` tools are listed, the MCP server did not start: run `/mcp` in Claude Code to reconnect it, and `agent-bus doctor` in the repo to check its config.

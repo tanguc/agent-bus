@@ -341,6 +341,7 @@ pub(crate) fn tool_unregister(conn: &Connection, team: &str, alias: &str, args: 
         "DELETE FROM peers WHERE team=?1 AND alias=?2",
         params![target_team, target_alias],
     )?;
+    crate::pair::drop_pairs(conn, target_team, target_alias)?;
     Ok(json!({"ok": true, "removed": n > 0, "id": format!("{}/{}", target_team, target_alias)}))
 }
 
@@ -504,6 +505,8 @@ pub(crate) fn tool_rename_team(conn: &Connection, from: &str, to: &str) -> rusql
     tx.execute("UPDATE messages SET sender_team=?2    WHERE sender_team=?1",    params![from, to])?;
     tx.execute("UPDATE messages SET recipient_team=?2 WHERE recipient_team=?1", params![from, to])?;
     tx.execute("UPDATE receipts SET reader_team=?2    WHERE reader_team=?1",    params![from, to])?;
+    tx.execute("UPDATE pairs SET chat_team=?2         WHERE chat_team=?1",      params![from, to])?;
+    tx.execute("UPDATE pairs SET agent_team=?2        WHERE agent_team=?1",     params![from, to])?;
     tx.commit()?;
     Ok(json!({"ok": true, "renamed": true, "from": from, "to": to, "agents": n}))
 }

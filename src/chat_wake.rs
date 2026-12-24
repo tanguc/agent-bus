@@ -94,15 +94,45 @@ fn describe(version: &str, result: Option<&str>) -> String {
 
 fn code_line(code: &str) -> String { format!("[bus-link {}]", code) }
 
-// code -> mailbox, without the expired ones
-fn codes() -> HashMap<String, String> {
+fn save_code(code: &str, mailbox: &str, text: &str) -> std::io::Result<()> {
+    fs::create_dir_all(codes_dir())?;
+    fs::write(codes_dir().join(code), json!({"mailbox": mailbox, "at": now_ms(), "text": text}).to_string())
+}
+
+fn drop_codes(mailbox: &str) {
+    for (c, (m, _)) in codes() { if m == mailbox { let _ = fs::remove_file(codes_dir().join(c)); } }
+}
+
+// the user pasted a line with this code, so it is on the chat's page already (pair.rs)
+pub(crate) fn expect(mailbox: &str, code: &str) {
+    if cfg!(test) { return; }
+    drop_codes(mailbox);
+    let _ = save_code(code, mailbox, code);
+}
+
+// why mail to a chat would wait, in words for the agent. None when it will be woken
+pub(crate) fn problem(chat: Option<&str>) -> Option<String> {
+    if !ready() {
+        return Some("nothing wakes desktop chats right now: ask the user to run `agent-bus chat-wake on` (macOS), or to say \"check your mailbox\" in the chat".into());
+    }
+    match chat {
+        // a pending code means the watcher is about to find the chat
+        Some(c) if !links().contains_key(c) && !codes().values().any(|(m, _)| m == c) => Some("that chat can't be woken yet: ask the user to say \"check your mailbox\" there".into()),
+        _ => None,
+    }
+}
+
+// code -> mailbox and the text to look for, without the expired ones
+fn codes() -> HashMap<String, (String, String)> {
     let mut out = HashMap::new();
     for e in fs::read_dir(codes_dir()).into_iter().flatten().flatten() {
         let v: Value = fs::read_to_string(e.path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
         if now_ms() - v["at"].as_i64().unwrap_or(0) > CODE_TTL_MS {
             let _ = fs::remove_file(e.path());
         } else if let Some(m) = v["mailbox"].as_str() {
-            out.insert(e.file_name().to_string_lossy().into_owned(), m.to_string());
+            let code = e.file_name().to_string_lossy().into_owned();
+            let text = v["text"].as_str().map(String::from).unwrap_or_else(|| code_line(&code));
+            out.insert(code, (m.to_string(), text));
         }
     }
     out
@@ -114,16 +144,15 @@ pub(crate) fn offer(team: &str, alias: &str, again: bool) -> Option<String> {
     if !ready() { return None; }
     let mailbox = format!("{}/{}", team, alias);
     if !again && links().contains_key(&mailbox) { return None; }
-    let code = match codes().into_iter().find(|(_, m)| *m == mailbox) {
-        Some((c, _)) => c,
+    let text = match codes().into_values().find(|(m, _)| *m == mailbox) {
+        Some((_, t)) => t,
         None => {
             let c = format!("{}{}", short_id(), short_id()).replace(|ch: char| !ch.is_ascii_alphanumeric(), "");
-            fs::create_dir_all(codes_dir()).ok()?;
-            fs::write(codes_dir().join(&c), json!({"mailbox": mailbox, "at": now_ms()}).to_string()).ok()?;
-            c
+            save_code(&c, &mailbox, &code_line(&c)).ok()?;
+            code_line(&c)
         }
     };
-    Some(format!("put this on a line of its own in your answer, so new mail can wake this conversation: {}", code_line(&code)))
+    Some(format!("put this on a line of its own in your answer, so new mail can wake this conversation: {}", text))
 }
 
 #[derive(Default)]
@@ -417,12 +446,12 @@ mod os {
     fn say(s: &str) { eprintln!("{} {}", now_ms() / 1000, s); }
 
     fn link_shown_codes(pages: &[Page]) {
-        for (code, mailbox) in codes() {
-            if let Some(p) = pages.iter().find(|p| p.shows(&code_line(&code))) {
+        for (mailbox, text) in codes().into_values() {
+            if let Some(p) = pages.iter().find(|p| p.shows(&text)) {
                 let mut l = links();
                 l.insert(mailbox.clone(), p.id.clone());
                 if crate::identity::write_json_atomic(&links_path(), &json!(l)).is_ok() {
-                    let _ = fs::remove_file(codes_dir().join(&code));
+                    drop_codes(&mailbox);
                     say(&format!("linked {} to chat {}", mailbox, p.id));
                 }
             }
