@@ -58,6 +58,14 @@ The block that `install` writes to a repo's `CLAUDE.local.md` is the `BOOTSTRAP`
 
 `doctor` warns `artifacts_local` when an agent file is tracked by git. That is the right call for a public repo and a deliberate choice for a private one, so check the repo's visibility before untracking anything.
 
+## Support a new Claude desktop version
+
+`chat-wake` depends on the app and on the claude.ai page in it ([desktop.md](desktop.md#when-claude-changes)). For a new version:
+
+1. Open a throwaway chat that is on the bus and run `agent-bus chat-wake check`. If the page has changed, find the new labels with Accessibility Inspector and add a row to `LABELS` in `src/chat_wake.rs`. Keep the old rows, since not everyone gets a new page on the same day.
+2. Send that chat a message from another agent, with the app in the background. It should wake, answer, and leave the front app alone. Send another one while it answers: the watcher has to wait.
+3. Add the version to `TESTED` and to the table in `docs/desktop.md`.
+
 ## Rename an identity
 
 A repo's identity lives in `.agent-bus`, a small JSON file agent-bus owns (local-only, excluded from git). Copies of it, kept so older binaries and running sessions resolve the same name:

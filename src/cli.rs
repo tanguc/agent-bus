@@ -773,7 +773,7 @@ pub(crate) fn usage() -> &'static str {
      \x20                            --session watches one session's pool mailbox\n\
      wait [--team t --as a] [--session id]   asyncRewake hook: exits 2 with a BUS: line on new mail\n\
      wake [on|off|status]          wire the wait hooks into this repo (docs/wake.md)\n\
-     chat-wake [on|off|status]     macOS: wake chats of the Claude desktop app on new mail\n\
+     chat-wake [on|off|check|status]   macOS: wake chats of the Claude desktop app on new mail\n\
      events [--all]                what agent-bus changed here and what to do about it\n\
      events ack <id> [--choice c]  mark an event handled (history: events --all)\n\
      pool [join [--name n] | take | give <name> | release] [--note ..]\n\

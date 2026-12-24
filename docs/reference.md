@@ -39,7 +39,7 @@ Mail:
 | `doorbell [--team t --as a] [--once] [--session id]` | watcher that prints a line when mail arrives |
 | `wait [--team t --as a] [--session id]` | `asyncRewake` hook command: exits 2 with a `BUS:` line on new mail |
 | `wake [on\|off\|status]` | wire or remove the wait hooks in this repo ([docs/wake.md](wake.md)) |
-| `chat-wake [on\|off\|status]` | macOS: wake linked chats of the Claude desktop app on new mail ([desktop.md](desktop.md#wake-a-chat-on-new-mail-macos)) |
+| `chat-wake [on\|off\|check\|status]` | macOS: wake linked chats of the Claude desktop app on new mail ([desktop.md](desktop.md#wake-a-chat-on-new-mail-macos)) |
 | `prune [--days N] [--guests [--all]]` | delete old messages and expired guests |
 
 Agents and teams:

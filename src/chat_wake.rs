@@ -17,6 +17,19 @@ const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
 const PER_HOUR: usize = 10;
 
+// app versions the whole cycle (find, type, Return, answer) was tested with by hand. add
+// one after the steps in docs/operations.md. this covers the app's side only: the page
+// comes from claude.ai and can change under the same version, so the watcher also checks
+// the page itself, see `inspect`
+const TESTED: &[&str] = &["19.56994.1"];
+const RECHECK_MS: i64 = 24 * HOUR_MS;
+
+// what this Mac knows about an app version
+const WORKS: &str = "works";
+const LOOKS_FINE: &str = "looks fine";
+const CHANGED: &str = "changed";
+
+// rows are only ever added: a page that still has the old texts stays readable.
 // message box, stop and send labels of claude.ai in every language it ships, taken from
 // the app's own translations. a label that changed isn't found, and nothing is sent
 const LABELS: &[(&str, &str, &[&str])] = &[
@@ -41,10 +54,42 @@ const NOTIFY_AFTER_MS: i64 = 20_000;
 fn dir() -> PathBuf { bus_home().join("chat-wake") }
 fn codes_dir() -> PathBuf { dir().join("codes") }
 fn state_path() -> PathBuf { dir().join("state") }
+fn versions_path() -> PathBuf { dir().join("versions.json") }
 fn links_path() -> PathBuf { dir().join("links.json") }
 
 fn links() -> HashMap<String, String> {
     fs::read_to_string(links_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn versions() -> serde_json::Map<String, Value> {
+    fs::read_to_string(versions_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+fn due(seen: &serde_json::Map<String, Value>, version: &str, now: i64) -> bool {
+    // a false alarm, such as a chat without a message box, shouldn't last all day
+    seen.get(version).map(|v| {
+        now - v["at"].as_i64().unwrap_or(0) > if v["result"] == CHANGED { HOUR_MS } else { RECHECK_MS }
+    }).unwrap_or(true)
+}
+
+// true when this is news: the version was fine or unknown and now isn't. a look at the
+// page never takes back a wake that worked, only the date
+fn record(seen: &mut serde_json::Map<String, Value>, version: &str, result: &str, now: i64) -> bool {
+    let before = seen.get(version).and_then(|v| v["result"].as_str()).unwrap_or("").to_string();
+    let keep = result == LOOKS_FINE && before == WORKS;
+    seen.insert(version.into(), json!({"result": if keep { WORKS } else { result }, "at": now}));
+    result == CHANGED && before != CHANGED
+}
+
+fn describe(version: &str, result: Option<&str>) -> String {
+    let known = if TESTED.contains(&version) { "tested" } else { "not in the tested list" };
+    let here = match result {
+        Some(WORKS) => "has woken a chat on this Mac",
+        Some(LOOKS_FINE) => "the page looks as expected",
+        Some(CHANGED) => "the page has changed, chats can't be woken: update agent-bus",
+        _ => "not checked yet, open a chat",
+    };
+    format!("Claude {}: {}, {}", version, known, here)
 }
 
 fn code_line(code: &str) -> String { format!("[bus-link {}]", code) }
@@ -142,6 +187,7 @@ mod os {
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
+    const NO_BOX: &str = "the message box was not found";
     const NO_PERMISSION: &str = "waiting for accessibility permission";
 
     fn nap(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
@@ -155,6 +201,48 @@ mod os {
 
     pub(super) fn running() -> bool {
         dir().join("lock").exists() && lock().is_none()
+    }
+
+    // the version is read once per process: an update replaces the app on disk while the
+    // old one keeps running
+    fn version_of(pid: i32, seen: &mut HashMap<i32, String>) -> String {
+        seen.entry(pid).or_insert_with(|| {
+            let run = |bin: &str, args: &[&str]| Command::new(bin).args(args).output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+            let exe = run("/bin/ps", &["-o", "comm=", "-p", &pid.to_string()]);
+            let info = exe.replace("/MacOS/Claude", "/Info");
+            let v = run("/usr/bin/defaults", &["read", &info, "CFBundleShortVersionString"]);
+            if v.is_empty() { "unknown".into() } else { v }
+        }).clone()
+    }
+
+    fn save_version(version: &str, result: &str) -> bool {
+        let mut seen = versions();
+        let news = record(&mut seen, version, result, now_ms());
+        let _ = crate::identity::write_json_atomic(&versions_path(), &Value::Object(seen));
+        news
+    }
+
+    // looks at the open chats without typing. Some only when a chat page is on screen
+    fn inspect(pages: &[Page], pid: i32) -> Option<&'static str> {
+        let p = pages.iter().find(|p| p.pid == pid)?;
+        if p.input().is_ok() { return Some(LOOKS_FINE); }
+        // a page that is still loading has no box either
+        nap(4000);
+        Some(if p.input().is_ok() { LOOKS_FINE } else { CHANGED })
+    }
+
+    fn check_versions(due_pids: &[(i32, String)]) {
+        let pids: Vec<i32> = due_pids.iter().map(|(p, _)| *p).collect();
+        let mut shown = pages(&pids);
+        if shown.is_empty() { nap(1500); shown = pages(&pids); }
+        for (pid, v) in due_pids {
+            let Some(r) = inspect(&shown, *pid) else { continue };
+            say(&format!("claude {}: {}", v, r));
+            if save_version(v, r) {
+                notify("agent-bus can't wake Claude chats", &format!("The chat page changed (Claude {}). Say \"check your mailbox\" by hand and update agent-bus.", v));
+            }
+        }
     }
 
     fn apps() -> Vec<i32> {
@@ -217,14 +305,18 @@ mod os {
             }).is_empty()
         }
 
+        fn input(&self) -> Result<Element, &'static str> {
+            let mut b = all(&self.page, &|role, e| role == "AXTextArea" && is_box(e.text("AXDescription").trim()));
+            if b.len() == 1 { Ok(b.remove(0)) } else { Err(NO_BOX) }
+        }
+
         fn shows(&self, needle: &str) -> bool {
             !all(&self.page, &|role, e| role == "AXStaticText" && e.text("AXValue").contains(needle)).is_empty()
         }
 
         fn wake(&self, line: &str) -> Result<(), &'static str> {
             if self.button(is_stop) { return Err("claude is busy in that chat"); }
-            let boxes = all(&self.page, &|role, e| role == "AXTextArea" && is_box(e.text("AXDescription").trim()));
-            let [input] = boxes.as_slice() else { return Err("the message box was not found") };
+            let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
             if !value().is_empty() { return Err("there is a draft in the message box"); }
             // the user may be typing somewhere else in the app, in an artifact for example
@@ -342,6 +434,8 @@ mod os {
         let mut chats: HashMap<String, Chat> = HashMap::new();
         let mut opened: Vec<i32> = vec![];
         let mut last_reason = String::new();
+        let mut app_versions: HashMap<i32, String> = HashMap::new();
+        let mut next_check = 0;
         say("watching");
         loop {
             // a new binary takes over in place, which keeps the permission of this process
@@ -355,6 +449,17 @@ mod os {
                 return;
             }
             let now = now_ms();
+            if now >= next_check {
+                next_check = now + 5 * 60_000;
+                let (running, known) = (apps(), versions());
+                app_versions.retain(|p, _| running.contains(p));
+                let mut list: Vec<(i32, String)> = running.iter().map(|p| (*p, version_of(*p, &mut app_versions))).collect();
+                list.retain(|(_, v)| due(&known, v, now));
+                if !list.is_empty() {
+                    check_versions(&list);
+                    if opened.is_empty() { release_apps(&running); }
+                }
+            }
             let mut todo = vec![];
             for (mailbox, chat) in links() {
                 let Some((t, a)) = mailbox.split_once('/') else { continue };
@@ -380,9 +485,15 @@ mod os {
             if waiting { link_shown_codes(&shown); }
             for (mailbox, chat, top, may_send) in todo {
                 let c = chats.get_mut(&mailbox).unwrap();
+                let page = shown.iter().find(|p| p.id == chat);
                 let r = if !may_send { Err("woken too often, waiting") }
-                    else if let Some(p) = shown.iter().find(|p| p.id == chat) { p.wake(&line()) }
+                    else if let Some(p) = page { p.wake(&line()) }
                     else { Err("that chat is not open on screen") };
+                if let Some(p) = page.filter(|_| r.is_ok()) {
+                    save_version(&version_of(p.pid, &mut app_versions), WORKS);
+                }
+                // the page may have changed since the last look
+                if r == Err(NO_BOX) { next_check = 0; let _ = forget_check(&version_of(page.unwrap().pid, &mut app_versions)); }
                 match r {
                     Ok(()) => { c.done(top, now_ms()); last_reason.clear(); say(&format!("woke {}", mailbox)); }
                     Err(why) => {
@@ -396,6 +507,16 @@ mod os {
             }
             nap(4000);
         }
+    }
+
+    // makes the next check due, keeping what is known
+    fn forget_check(version: &str) -> std::io::Result<()> {
+        let mut seen = versions();
+        match seen.get_mut(version) {
+            Some(v) if v["result"] != CHANGED => { v["at"] = json!(0); }
+            _ => return Ok(()),
+        }
+        crate::identity::write_json_atomic(&versions_path(), &Value::Object(seen))
     }
 
     fn permission_hint() {
@@ -439,13 +560,22 @@ mod os {
                 if let Err(e) = started { eprintln!("error: could not start the watcher: {}", e); std::process::exit(1); }
                 for _ in 0..50 { if running() && !state().is_empty() { break; } nap(100); }
             }
+            "check" => {
+                if !ax::trusted() { permission_hint(); }
+                let _ = fs::create_dir_all(dir());
+                let (pids, mut seen) = (apps(), HashMap::new());
+                if pids.is_empty() { println!("the Claude app is not running"); return; }
+                let list: Vec<(i32, String)> = pids.iter().map(|p| (*p, version_of(*p, &mut seen))).collect();
+                check_versions(&list);
+                release_apps(&pids);
+            }
             "off" => { stop(); }
             "status" => {}
-            other => { eprintln!("error: unknown action `{}` (on, off or status)", other); std::process::exit(2); }
+            other => { eprintln!("error: unknown action `{}` (on, off, check or status)", other); std::process::exit(2); }
         }
         let (on, l, at_login) = (running(), links(), agent_path().exists());
         let permission = on && state() == WATCHING;
-        if as_json { println!("{}", json!({"running": on, "permission": permission, "at_login": at_login, "links": l})); return; }
+        if as_json { println!("{}", json!({"running": on, "permission": permission, "at_login": at_login, "links": l, "versions": versions(), "tested": TESTED})); return; }
         println!("chat-wake {}", match (on, permission) {
             (true, true) => "on: new mail wakes the linked chats while they are open on screen",
             (true, false) => "waits for permission: turn on agent-bus in System Settings > Privacy & Security > Accessibility",
@@ -456,6 +586,7 @@ mod os {
         names.sort();
         for n in names { println!("  {}", n); }
         if l.is_empty() { println!("  no chat linked yet: say \"check your mailbox\" in a chat that joined the bus"); }
+        for (v, r) in versions() { println!("  {}", describe(&v, r["result"].as_str())); }
         println!("log: {}", dir().join("log").display());
         if action == "on" && !on { std::process::exit(1); }
     }
@@ -515,6 +646,22 @@ mod tests {
         assert!(is_stop("Arrêter la réponse") && is_send("Envoyer un message") && is_box("Écrivez votre requête à Claude"));
         assert!(!is_stop("Stop task") && !is_send("Send feedback") && !is_box(""));
         for (b, s, send) in LABELS { assert!(!is_send(s) && !is_stop(b) && send.iter().all(|x| !is_stop(x))); }
+    }
+
+    #[test]
+    fn a_changed_page_is_news_once_and_a_wake_that_worked_is_kept() {
+        let mut seen = serde_json::Map::new();
+        assert!(due(&seen, "1.0", 5));
+        assert!(!record(&mut seen, "1.0", WORKS, 5));
+        assert!(!due(&seen, "1.0", 6) && due(&seen, "1.0", 6 + RECHECK_MS) && due(&seen, "1.1", 6));
+        record(&mut seen, "1.0", LOOKS_FINE, 7);
+        assert_eq!(seen["1.0"], json!({"result": WORKS, "at": 7}));
+        assert!(record(&mut seen, "1.0", CHANGED, 8));
+        assert!(!record(&mut seen, "1.0", CHANGED, 9));
+        assert!(due(&seen, "1.0", 10 + HOUR_MS) && !due(&seen, "1.0", HOUR_MS));
+        assert!(describe("1.0", Some(CHANGED)).contains("not in the tested list"));
+        assert!(!record(&mut seen, "1.0", LOOKS_FINE, 10));
+        assert_eq!(seen["1.0"]["result"], LOOKS_FINE);
     }
 
     #[cfg(target_os = "macos")]

@@ -25,6 +25,19 @@ A chat is linked to its mailbox when it joins the bus or polls while the watcher
 
 The watcher sends only when the chat is open in an app window, Claude isn't answering, the message box is empty and you aren't typing elsewhere in the app. The app can be behind other windows. Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
 
-It types that one line and never the content of a message, wakes a chat once per batch of new mail, at most once a minute and 10 times an hour. Each wake is a normal message in the chat and counts toward your usage. It finds the message box and the buttons by their labels, in the 11 languages the app ships: English, French, German, Spanish (two variants), Italian, Brazilian Portuguese, Indonesian, Hindi, Japanese and Korean. If an app update renames them, nothing is sent and you get the notification; the table is `LABELS` in `src/chat_wake.rs`.
+It types that one line and never the content of a message, wakes a chat once per batch of new mail, at most once a minute and 10 times an hour. Each wake is a normal message in the chat and counts toward your usage. It finds the message box and the buttons by their labels, in the 11 languages the app ships: English, French, German, Spanish (two variants), Italian, Brazilian Portuguese, Indonesian, Hindi, Japanese and Korean.
+
+### When Claude changes
+
+Two things can change. The app has a version. The chat page inside it is loaded from claude.ai and has none, so it can change under the same app version.
+
+- **App:** the versions tested by hand are listed in `TESTED` in `src/chat_wake.rs`. A version that isn't in the list still works when its page passes the check below; `agent-bus chat-wake status` says which case yours is.
+- **Page:** the watcher looks for the message box on every new app version, once a day, and whenever a wake can't find it. It doesn't type anything for this. When the box is gone it notifies you once, and mail waits. `agent-bus chat-wake check` does the same on demand.
+
+| Claude app | Tested | Language |
+|---|---|---|
+| 19.56994.1 | 2026-12-24 | English |
+
+The labels are in the `LABELS` table. The check can't see a renamed stop button, because that one only shows while Claude answers.
 
 `~/.agent-bus/chat-wake/log` says what it did and why it waited. How it works is in `src/chat_wake.rs`.
