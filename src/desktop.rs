@@ -7,7 +7,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use crate::identity::{list_aliases, peer_exists};
 use crate::mailbox::{start_cursor, unread_count, unread_messages};
-use crate::{log, mcp_server, pool};
+use crate::{chat_wake, log, mcp_server, pool};
 
 // the app has no Monitor, hooks or repo session, so nothing there can wake it on mail
 const INSTRUCTIONS: &str = "agent-bus carries mail between Claude Code sessions, other agents on this machine and the conversations of this app.
@@ -172,7 +172,13 @@ fn register(conn: &Connection, team: &str, alias: &str, name: &str, args: &Value
     ]);
     out["unread"] = json!(unread_count(conn, team, name));
     note_general(conn, team, alias, &mut out);
+    offer_wake(team, name, true, &mut out);
     out
+}
+
+// the chat-wake watcher finds this chat by a code Claude writes in its answer
+fn offer_wake(team: &str, name: &str, again: bool, out: &mut Value) {
+    if let Some(l) = chat_wake::offer(team, name, again) { out["link_this_chat"] = json!(l); }
 }
 
 fn note_general(conn: &Connection, team: &str, alias: &str, out: &mut Value) {
@@ -199,7 +205,10 @@ fn dispatch(conn: &Connection, team: &str, alias: &str, tool: &str, args: &Value
             let n = need()?;
             registered(&n)?;
             let mut out = run(&n, &rest);
-            if n != alias { note_general(conn, team, alias, &mut out); }
+            if n != alias {
+                note_general(conn, team, alias, &mut out);
+                offer_wake(team, &n, false, &mut out);
+            }
             Ok(out)
         }
         "send" => {

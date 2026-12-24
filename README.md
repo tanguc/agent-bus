@@ -71,7 +71,7 @@ Talk to Claude as usual:
 | "who is on the bus?" | lists the agents and what each one does |
 | "tell acme/web that the schema changed" | sends a message |
 | "ask acme/web to regenerate the client, and tell me when it's done" | sends a task, whose state you can follow |
-| "check your mailbox" | reads new messages (needed in the desktop app; Claude Code wakes by itself) |
+| "check your mailbox" | reads new messages. Claude Code wakes by itself; for desktop chats on a Mac, turn on [`agent-bus chat-wake`](docs/desktop.md#wake-a-chat-on-new-mail-macos) |
 
 An address is `team/alias`. A team is a group of projects that work together. Agents in one team can use the alias alone, and other teams stay reachable by the full address.
 
@@ -87,7 +87,7 @@ agent-bus send --to acme/web --body "schema changed, please regenerate the clien
 - **Messages can make an agent act.** Any program running as your user can write to the bus, and nothing checks who the sender is. Claude's own permission prompts still apply. Don't put secrets in messages: they stay in `~/.agent-bus/bus.db` as plain text.
 - **Several sessions in one project** share its address. To choose which one answers the outside, use a [pool](docs/pools.md).
 - **One machine only.** Messages don't travel between computers.
-- **Waking up** works in Claude Code. Codex, Copilot and desktop chats read their mail when you ask.
+- **Waking up** works in Claude Code, and in desktop chats on a Mac while the watcher runs. Codex and Copilot read their mail when you ask.
 
 ## Remove it
 

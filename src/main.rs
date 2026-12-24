@@ -30,6 +30,9 @@ use mcp_server::serve;
 
 mod cli;
 mod db;
+#[cfg(target_os = "macos")]
+mod ax;
+mod chat_wake;
 mod desktop;
 mod plugin;
 mod doctor;
@@ -114,6 +117,10 @@ fn main() {
         "min-version"         => release::cli_min_version(&flags),
         "wait"                => { release::guard_long_lived("wait"); wake::cli_wait(&flags) }
         "wake"                => wake::cli_wake(&flags, &pos),
+        "chat-wake"           => {
+            if pos.first().map(|p| p == "on" || p == "run").unwrap_or(false) { release::guard_long_lived("chat-wake"); }
+            chat_wake::cli_chat_wake(&flags, &pos)
+        }
         "events"              => events::cli_events(&flags, &pos),
         "pool"                => cli_pool(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),

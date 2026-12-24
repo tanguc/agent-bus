@@ -1,0 +1,142 @@
+// the few macOS accessibility calls chat_wake needs, on the system frameworks
+
+use std::ffi::{c_char, c_void, CString};
+
+type Ref = *const c_void;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> u8;
+    fn AXUIElementCreateApplication(pid: i32) -> Ref;
+    fn AXUIElementCopyAttributeValue(e: Ref, name: Ref, out: *mut Ref) -> i32;
+    fn AXUIElementSetAttributeValue(e: Ref, name: Ref, value: Ref) -> i32;
+    fn AXUIElementSetMessagingTimeout(e: Ref, secs: f32) -> i32;
+    fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
+    fn CGEventPostToPid(pid: i32, event: Ref);
+}
+
+#[link(name = "CoreFoundation", kind = "framework")]
+extern "C" {
+    static kCFBooleanTrue: Ref;
+    static kCFBooleanFalse: Ref;
+    fn CFRetain(r: Ref) -> Ref;
+    fn CFRelease(r: Ref);
+    fn CFGetTypeID(r: Ref) -> usize;
+    fn CFStringGetTypeID() -> usize;
+    fn CFURLGetTypeID() -> usize;
+    fn CFArrayGetTypeID() -> usize;
+    fn CFBooleanGetTypeID() -> usize;
+    fn CFBooleanGetValue(r: Ref) -> u8;
+    fn CFURLGetString(r: Ref) -> Ref;
+    fn CFArrayGetCount(r: Ref) -> isize;
+    fn CFArrayGetValueAtIndex(r: Ref, i: isize) -> Ref;
+    fn CFStringCreateWithCString(alloc: Ref, s: *const c_char, enc: u32) -> Ref;
+    fn CFStringGetLength(r: Ref) -> isize;
+    fn CFStringGetCString(r: Ref, buf: *mut c_char, len: isize, enc: u32) -> u8;
+}
+
+const UTF8: u32 = 0x0800_0100;
+
+// an owned CF reference
+struct Cf(Ref);
+
+impl Drop for Cf {
+    fn drop(&mut self) {
+        unsafe { CFRelease(self.0) }
+    }
+}
+
+impl Cf {
+    fn own(r: Ref) -> Option<Cf> {
+        if r.is_null() { None } else { Some(Cf(r)) }
+    }
+
+    fn is(&self, type_id: unsafe extern "C" fn() -> usize) -> bool {
+        unsafe { CFGetTypeID(self.0) == type_id() }
+    }
+}
+
+fn cfstr(s: &str) -> Option<Cf> {
+    let c = CString::new(s).ok()?;
+    Cf::own(unsafe { CFStringCreateWithCString(std::ptr::null(), c.as_ptr(), UTF8) })
+}
+
+unsafe fn rust_string(r: Ref) -> String {
+    let max = CFStringGetLength(r) * 4 + 1;
+    let mut buf = vec![0u8; max as usize];
+    if CFStringGetCString(r, buf.as_mut_ptr() as *mut c_char, max, UTF8) == 0 { return String::new(); }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(0);
+    String::from_utf8_lossy(&buf[..end]).into_owned()
+}
+
+pub(crate) fn trusted() -> bool {
+    unsafe { AXIsProcessTrusted() != 0 }
+}
+
+pub(crate) struct Element(Cf);
+
+impl Element {
+    pub(crate) fn app(pid: i32) -> Option<Element> {
+        let e = Cf::own(unsafe { AXUIElementCreateApplication(pid) })?;
+        // an app that hangs must not hang the watcher
+        unsafe { AXUIElementSetMessagingTimeout(e.0, 1.5) };
+        Some(Element(e))
+    }
+
+    fn get(&self, name: &str) -> Option<Cf> {
+        let key = cfstr(name)?;
+        let mut out: Ref = std::ptr::null();
+        let rc = unsafe { AXUIElementCopyAttributeValue(self.0 .0, key.0, &mut out) };
+        let v = Cf::own(out);
+        if rc == 0 { v } else { None }
+    }
+
+    pub(crate) fn text(&self, name: &str) -> String {
+        match self.get(name) {
+            Some(v) if v.is(CFStringGetTypeID) => unsafe { rust_string(v.0) },
+            Some(v) if v.is(CFURLGetTypeID) => unsafe { rust_string(CFURLGetString(v.0)) },
+            _ => String::new(),
+        }
+    }
+
+    pub(crate) fn flag(&self, name: &str) -> bool {
+        self.get(name).map(|v| v.is(CFBooleanGetTypeID) && unsafe { CFBooleanGetValue(v.0) != 0 }).unwrap_or(false)
+    }
+
+    pub(crate) fn set_flag(&self, name: &str, on: bool) -> bool {
+        let Some(key) = cfstr(name) else { return false };
+        unsafe { AXUIElementSetAttributeValue(self.0 .0, key.0, if on { kCFBooleanTrue } else { kCFBooleanFalse }) == 0 }
+    }
+
+    pub(crate) fn set_text(&self, name: &str, value: &str) -> bool {
+        let (Some(key), Some(v)) = (cfstr(name), cfstr(value)) else { return false };
+        unsafe { AXUIElementSetAttributeValue(self.0 .0, key.0, v.0) == 0 }
+    }
+
+    pub(crate) fn child(&self, name: &str) -> Option<Element> {
+        self.get(name).map(Element)
+    }
+
+    pub(crate) fn children(&self) -> Vec<Element> {
+        let Some(list) = self.get("AXChildren").filter(|v| v.is(CFArrayGetTypeID)) else { return vec![] };
+        unsafe {
+            (0..CFArrayGetCount(list.0))
+                .filter_map(|i| Cf::own(CFArrayGetValueAtIndex(list.0, i)).map(|c| {
+                    // the array owns its items, keep one reference of our own
+                    CFRetain(c.0);
+                    Element(c)
+                }))
+                .collect()
+        }
+    }
+}
+
+// goes to that app only, whatever is in front
+pub(crate) fn press_return(pid: i32) {
+    for down in [true, false] {
+        if let Some(e) = Cf::own(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), 36, down) }) {
+            unsafe { CGEventPostToPid(pid, e.0) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
