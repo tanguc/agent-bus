@@ -18,13 +18,13 @@ A chat that designs an artifact can work with the Claude Code session that uses 
 
 Pasting the line is your permission for that one agent: the chat does the work it asks for on its artifact and answers, without asking you each time. It still asks you before anything else, such as sharing or deleting, and before acting on mail from anyone else. These rules come with the messages, so a long conversation doesn't lose them. They are instructions to Claude, not a technical lock. A code works for one chat and expires after 30 minutes.
 
-If the watcher below runs, the line also links the chat, so new mail wakes it. You can start in the chat too: "connect this chat to acme/api". To end it, say "disconnect" on either side.
+If the watcher below runs, the line also links the chat, so new mail wakes it. You can start in the chat too: "connect this chat to acme/api". A chat that isn't connected asks you before each answer; both sides are told so, and offer to connect. To end a connection, say "disconnect" on either side.
 
 ### Files
 
-A chat can't write to your disk, and it doesn't have to. It passes the text of its files to the extension, which runs on your Mac and saves them in `~/.agent-bus/files/`. The agent gets the paths and copies what it needs into the project; Claude Code may ask you once for access to that folder. In the other direction, the chat gets the text of the files an agent sends.
+Most chats can't write to your disk, and they don't have to. The chat passes the text of its files to the extension, which runs on your Mac and saves them in `~/.agent-bus/files/`. The agent gets the paths and copies what it needs into the project; Claude Code may ask you once for access to that folder. In the other direction, the chat gets the text of the files an agent sends.
 
-This works for text: HTML, CSS, SVG, JSON. Up to 20 files per message and 512 KB each. Export photos and PNG files from the chat yourself. `agent-bus prune` removes the files of the messages it deletes.
+This works for text: HTML, CSS, SVG, JSON. Up to 20 files per message and 512 KB each. Export photos and PNG files from the chat yourself. If the app has access to the project folder, the chat can also write there directly; it asks you first. `agent-bus prune` removes the files of the messages it deletes.
 
 ## Wake a chat on new mail (macOS)
 

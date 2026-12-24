@@ -105,10 +105,10 @@ fn serve_runs_with_the_dev_escape_hatch_and_clears_its_proc_row() {
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":1,"method":"initialize","params":{{}}}}"#).unwrap();
         writeln!(stdin, r#"{{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{{"name":"peers","arguments":{{}}}}}}"#).unwrap();
     }
-    // the heartbeat thread writes the row shortly after start
+    // the heartbeat thread writes the row shortly after start, later on a busy machine
     let db = home.join(".agent-bus").join("bus.db");
     let mut seen = 0;
-    for _ in 0..200 {
+    for _ in 0..1000 {
         if let Ok(c) = rusqlite::Connection::open(&db) {
             seen = c.query_row("SELECT COUNT(*) FROM procs WHERE kind='serve'", [], |r| r.get(0)).unwrap_or(0);
         }

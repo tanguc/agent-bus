@@ -94,7 +94,7 @@ fn describe(version: &str, result: Option<&str>) -> String {
 
 fn code_line(code: &str) -> String { format!("[bus-link {}]", code) }
 
-fn save_code(code: &str, mailbox: &str, text: &str) -> std::io::Result<()> {
+pub(crate) fn save_code(code: &str, mailbox: &str, text: &str) -> std::io::Result<()> {
     fs::create_dir_all(codes_dir())?;
     fs::write(codes_dir().join(code), json!({"mailbox": mailbox, "at": now_ms(), "text": text}).to_string())
 }
@@ -108,6 +108,11 @@ pub(crate) fn expect(mailbox: &str, code: &str) {
     if cfg!(test) { return; }
     drop_codes(mailbox);
     let _ = save_code(code, mailbox, code);
+}
+
+// a mailbox the watcher knows belongs to a chat of the desktop app
+pub(crate) fn is_chat(mailbox: &str) -> bool {
+    links().contains_key(mailbox) || codes().values().any(|(m, _)| m == mailbox)
 }
 
 // why mail to a chat would wait, in words for the agent. None when it will be woken

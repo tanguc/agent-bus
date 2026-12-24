@@ -1,5 +1,5 @@
-// files sent with a message. a desktop chat can't write on this machine, but its server
-// can, so send(files) takes their text and stores it under ~/.agent-bus/files/<id>/.
+// files sent with a message. a desktop chat usually can't write on this machine, but its
+// server can, so send(files) takes their text and stores it under ~/.agent-bus/files/<id>/.
 // the paths go at the end of the body rather than in a column of their own: a reader on an
 // older version, a pool relay and the CLI all show them without knowing about files
 
