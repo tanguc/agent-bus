@@ -13,6 +13,10 @@ extern "C" {
     fn AXUIElementCopyAttributeValue(e: Ref, name: Ref, out: *mut Ref) -> i32;
     fn AXUIElementSetAttributeValue(e: Ref, name: Ref, value: Ref) -> i32;
     fn AXUIElementSetMessagingTimeout(e: Ref, secs: f32) -> i32;
+    fn AXUIElementCreateSystemWide() -> Ref;
+    fn AXUIElementCopyElementAtPosition(e: Ref, x: f32, y: f32, out: *mut Ref) -> i32;
+    fn AXValueGetTypeID() -> usize;
+    fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> u8;
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
     fn CGEventPostToPid(pid: i32, event: Ref);
 }
@@ -27,6 +31,7 @@ extern "C" {
     fn CFRetain(r: Ref) -> Ref;
     fn CFRelease(r: Ref);
     fn CFGetTypeID(r: Ref) -> usize;
+    fn CFEqual(a: Ref, b: Ref) -> u8;
     fn CFStringGetTypeID() -> usize;
     fn CFURLGetTypeID() -> usize;
     fn CFArrayGetTypeID() -> usize;
@@ -129,6 +134,30 @@ impl Element {
 
     pub(crate) fn child(&self, name: &str) -> Option<Element> {
         self.get(name).map(Element)
+    }
+
+    // a CGPoint (kind 1) or a CGSize (kind 2)
+    fn pair(&self, name: &str, kind: u32) -> Option<[f64; 2]> {
+        let v = self.get(name).filter(|v| v.is(AXValueGetTypeID))?;
+        let mut out = [0f64; 2];
+        (unsafe { AXValueGetValue(v.0, kind, out.as_mut_ptr() as *mut c_void) } != 0).then_some(out)
+    }
+
+    // whether any part of this element is what the user would hit with the mouse, looking
+    // at a grid of points. false when its window is covered, minimized or on another desktop
+    pub(crate) fn in_view(&self) -> bool {
+        let (Some(p), Some(s), Some(win)) = (self.pair("AXPosition", 1), self.pair("AXSize", 2), self.child("AXWindow")) else { return false };
+        let Some(all) = Cf::own(unsafe { AXUIElementCreateSystemWide() }) else { return false };
+        unsafe { AXUIElementSetMessagingTimeout(all.0, 0.5) };
+        const N: i32 = 5;
+        (0..N * N).any(|i| {
+            let at = |k: usize, n: i32| (p[k] + s[k] * (n as f64 + 0.5) / N as f64) as f32;
+            let mut out: Ref = std::ptr::null();
+            let rc = unsafe { AXUIElementCopyElementAtPosition(all.0, at(0, i % N), at(1, i / N), &mut out) };
+            let Some(hit) = Cf::own(out).filter(|_| rc == 0).map(Element) else { return false };
+            let same = |e: &Element| unsafe { CFEqual(e.0 .0, win.0 .0) != 0 };
+            same(&hit) || hit.child("AXWindow").map(|w| same(&w)).unwrap_or(false)
+        })
     }
 
     pub(crate) fn children(&self) -> Vec<Element> {

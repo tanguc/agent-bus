@@ -41,7 +41,13 @@ It needs the accessibility permission (System Settings > Privacy & Security > Ac
 
 A chat is linked to its mailbox when it joins the bus or polls while the watcher runs: Claude writes a one-time code such as `[bus-link 4f2a9c1e]` in its answer, and the watcher looks for it on the page. A line from "connect to a desktop chat" carries a code already. Leave the chat open until its answer is finished.
 
-The watcher sends only when the chat is open in an app window, Claude isn't answering, the message box is empty and you aren't typing elsewhere in the app. The app can be behind other windows or on another desktop (Space). Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
+The watcher sends only when the chat is open in an app window, Claude isn't answering, the message box is empty and you aren't typing elsewhere in the app. Some part of the chat has to be in view; the app doesn't have to be in front. Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
+
+To wake chats whose window is fully covered or on another desktop (Space), start the app with an option that keeps hidden pages up to date. Without it the page stands still while nobody sees it, and the watcher could miss a draft or an answer in progress, so it waits:
+
+```sh
+open -a Claude --args --disable-backgrounding-occluded-windows
+```
 
 It types that one line and never the content of a message, wakes a chat once per batch of new mail, at most once a minute and 10 times an hour. Each wake is a normal message in the chat and counts toward your usage. It finds the message box and the buttons by their labels, in the 11 languages the app ships: English, French, German, Spanish (two variants), Italian, Brazilian Portuguese, Indonesian, Hindi, Japanese and Korean.
 

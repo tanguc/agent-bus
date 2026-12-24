@@ -160,6 +160,9 @@ pub(crate) fn offer(team: &str, alias: &str, again: bool) -> Option<String> {
     Some(format!("put this on a line of its own in your answer, so new mail can wake this conversation: {}", text))
 }
 
+#[cfg(target_os = "macos")]
+const HOLD_MS: i64 = 60_000;
+
 #[derive(Default)]
 struct Chat {
     // highest message id the chat was woken for, or the user notified about
@@ -167,6 +170,8 @@ struct Chat {
     notified: i64,
     since: i64,
     sent: Vec<i64>,
+    // no try before this time: the last one typed the line and could not see it go out
+    held: i64,
 }
 
 #[derive(Debug, PartialEq)]
@@ -222,6 +227,8 @@ mod os {
     use std::time::Duration;
 
     const NO_BOX: &str = "the message box was not found";
+    const OUT_OF_VIEW: &str = "the window of that chat is not in view";
+    const NOT_TAKEN: &str = "the app did not take the line";
     const NO_PERMISSION: &str = "waiting for accessibility permission";
 
     fn nap(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
@@ -304,6 +311,15 @@ mod os {
 
     struct Page { pid: i32, app: Element, page: Element, id: String }
 
+    // Chromium stops updating a page nobody can see, and accessibility keeps showing how it
+    // was: a new draft or an answer in progress would be missed. an app started with this option keeps such pages going
+    const LIVE_OPTION: &str = "--disable-backgrounding-occluded-windows";
+
+    fn stays_live(pid: i32) -> bool {
+        Command::new("/bin/ps").args(["-ww", "-o", "args=", "-p", &pid.to_string()]).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(LIVE_OPTION)).unwrap_or(false)
+    }
+
     // the chats on screen, one per app window. a page that isn't shown isn't in the tree
     fn pages(pids: &[i32]) -> Vec<Page> {
         let mut out = vec![];
@@ -368,10 +384,12 @@ mod os {
         }
 
         fn wake(&self, line: &str) -> Result<(), &'static str> {
+            if !self.page.in_view() && !stays_live(self.pid) { return Err(OUT_OF_VIEW); }
             if self.button(is_stop) { return Err("claude is busy in that chat"); }
             let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
-            if !value().is_empty() { return Err("there is a draft in the message box"); }
+            // our own line may be left from a try that failed
+            if !value().is_empty() && value() != line { return Err("there is a draft in the message box"); }
             // the user may be typing somewhere else in the app, in an artifact for example
             if self.app.flag("AXFrontmost") && !input.flag("AXFocused") {
                 let typing = self.app.child("AXFocusedUIElement")
@@ -390,8 +408,9 @@ mod os {
                     if value() != line { return Ok(()); }
                 }
             }
-            if value() == line { input.set_text("AXValue", ""); }
-            Err("the app did not take the line")
+            // it may be in the box without showing, so take it out in that case too
+            if value().is_empty() || value() == line { input.set_text("AXValue", ""); }
+            Err(NOT_TAKEN)
         }
     }
 
@@ -489,12 +508,12 @@ mod os {
         let mut last_reason = String::new();
         let mut app_versions: HashMap<i32, String> = HashMap::new();
         let mut next_check = 0;
+        let mut next_open = 0;
         say("watching");
         loop {
             // a new binary takes over in place, which keeps the permission of this process
             let now_exe = release::stamp(&exe);
             if start.is_some() && now_exe.is_some() && now_exe != start {
-                release_apps(&opened);
                 say("new binary, starting it");
                 drop(held);
                 let e = Command::new(&exe).args(["chat-wake", "run"]).exec();
@@ -510,7 +529,6 @@ mod os {
                 list.retain(|(_, v)| due(&known, v, now));
                 if !list.is_empty() {
                     check_versions(&list);
-                    if opened.is_empty() { release_apps(&running); }
                 }
             }
             let mut todo = vec![];
@@ -527,25 +545,33 @@ mod os {
             }
             let waiting = !codes().is_empty();
             if todo.is_empty() && !waiting {
-                if !opened.is_empty() { release_apps(&opened); opened.clear(); }
+                // a page shows up in the tree only if access was on while it was in view, so it
+                // stays on, also for apps that were started later
+                if now >= next_open {
+                    next_open = now + 10_000;
+                    opened = apps();
+                    for pid in &opened { if let Some(a) = Element::app(*pid) { a.set_flag("AXManualAccessibility", true); } }
+                }
                 nap(2000);
                 continue;
             }
-            let first_look = opened.is_empty();
-            opened = apps();
-            let shown = if first_look { first_pages(&opened) } else { pages(&opened) };
+            let now_open = apps();
+            let shown = if now_open.iter().any(|p| !opened.contains(p)) { first_pages(&now_open) } else { pages(&now_open) };
+            opened = now_open;
             if waiting { link_shown_codes(&shown); }
             for (mailbox, chat, top, may_send) in todo {
                 let c = chats.get_mut(&mailbox).unwrap();
                 let page = shown.iter().find(|p| p.id == chat);
-                let r = if !may_send { Err("woken too often, waiting") }
+                let r = if now < c.held { Err(NOT_TAKEN) }
+                    else if !may_send { Err("woken too often, waiting") }
                     else if let Some(p) = page { p.wake(&line()) }
-                    else { Err("that chat is not open on screen") };
+                    else { Err("that chat is not open, or its window was never in view") };
                 if let Some(p) = page.filter(|_| r.is_ok()) {
                     save_version(&version_of(p.pid, &mut app_versions), WORKS);
                 }
                 // the page may have changed since the last look
                 if r == Err(NO_BOX) { next_check = 0; let _ = forget_check(&version_of(page.unwrap().pid, &mut app_versions)); }
+                if r == Err(NOT_TAKEN) && now >= c.held { c.held = now_ms() + HOLD_MS; }
                 match r {
                     Ok(()) => { c.done(top, now_ms()); last_reason.clear(); say(&format!("woke {}", mailbox)); }
                     Err(why) => {
