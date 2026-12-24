@@ -234,8 +234,7 @@ mod os {
 
     fn check_versions(due_pids: &[(i32, String)]) {
         let pids: Vec<i32> = due_pids.iter().map(|(p, _)| *p).collect();
-        let mut shown = pages(&pids);
-        if shown.is_empty() { nap(1500); shown = pages(&pids); }
+        let shown = first_pages(&pids);
         for (pid, v) in due_pids {
             let Some(r) = inspect(&shown, *pid) else { continue };
             say(&format!("claude {}: {}", v, r));
@@ -279,12 +278,32 @@ mod os {
             app.set_flag("AXManualAccessibility", true);
             let mut areas = vec![];
             find(&app, 0, false, &|role, _| role == "AXWebArea", &mut areas);
+            // a window on another desktop (Space) is missing from the children of the app, but
+            // the app still names it as its main window
+            if areas.is_empty() {
+                for w in ["AXMainWindow", "AXFocusedWindow"].iter().filter_map(|k| app.child(k)) {
+                    find(&w, 0, false, &|role, _| role == "AXWebArea", &mut areas);
+                    if !areas.is_empty() { break; }
+                }
+            }
             for page in areas {
                 let url = page.text("AXURL");
                 if let (Some(id), Some(app)) = (chat_id(&url), Element::app(*pid)) {
                     out.push(Page { pid: *pid, app, page, id: id.to_string() });
                 }
             }
+        }
+        out
+    }
+
+    // the app builds its tree on demand: right away for a window in view, after some
+    // seconds for one on another desktop
+    fn first_pages(pids: &[i32]) -> Vec<Page> {
+        let mut out = pages(pids);
+        for _ in 0..12 {
+            if pids.iter().all(|pid| out.iter().any(|p| p.pid == *pid)) { break; }
+            nap(500);
+            out = pages(pids);
         }
         out
     }
@@ -480,8 +499,7 @@ mod os {
             }
             let first_look = opened.is_empty();
             opened = apps();
-            let mut shown = pages(&opened);
-            if first_look && shown.is_empty() { nap(1500); shown = pages(&opened); }
+            let shown = if first_look { first_pages(&opened) } else { pages(&opened) };
             if waiting { link_shown_codes(&shown); }
             for (mailbox, chat, top, may_send) in todo {
                 let c = chats.get_mut(&mailbox).unwrap();
