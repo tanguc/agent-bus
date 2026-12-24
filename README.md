@@ -59,6 +59,8 @@ task mcpb       # writes target/agent-bus.mcpb
 
 Open the file with the app you want it in. If you run several desktop apps, double-click opens the default one; in the others, install it from the app's extension settings. It asks for a team and an alias. Use a different alias in each app: two apps with the same identity share one cursor and take each other's mail.
 
+All conversations in one app share its mailbox, and each message goes to the conversation that polls first. Ask for a "peek" to look without taking the mail.
+
 Nothing wakes a desktop conversation when mail arrives, so say "check your mailbox". The extension runs the installed `agent-bus`, not a copy of its own, so `task install` upgrades it; restart the app afterwards. The source is in `desktop/`.
 
 ## Identity and teams
@@ -182,7 +184,7 @@ In Claude Code you can skip the Monitor entirely: `install` wires it for new rep
 | `AGENT_BUS_HOME` | state directory (default `~/.agent-bus`) |
 | `AGENT_BUS_DB` | SQLite path (default `$AGENT_BUS_HOME/bus.db`) |
 | `AGENT_BUS_SESSION_ID` | stable session id for pools when `CLAUDE_CODE_SESSION_ID` isn't set (non-Claude clients) |
-| `AGENT_BUS_CLIENT=desktop` | serve the short desktop instructions and leave out the repo tools (`pool_join`, `pool`, `pool_role`, `events`); the desktop extension sets it |
+| `AGENT_BUS_CLIENT=desktop` | serve the short desktop instructions and leave out the repo tools (`pool_join`, `pool`, `pool_role`, `events`) and `guest`; the desktop extension sets it |
 | `AGENT_BUS_NO_GIT_EXCLUDE=1` | `install` doesn't touch `.git/info/exclude` |
 | `AGENT_BUS_ALLOW_NO_GIT=1` | silence the warning when installing outside a git repo |
 | `AGENT_BUS_LOG=0` | turn off the event log (`$AGENT_BUS_HOME/events.jsonl`, on by default, 10 MiB files, 9 rotated kept, never message bodies) |

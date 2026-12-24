@@ -196,7 +196,7 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
         "notifications/initialized" | "initialized" => None,
         "ping" => Some(json!({"jsonrpc":"2.0","id":id,"result":{}})),
         "tools/list" => {
-            let tools = if mcp::desktop_client() { mcp::desktop_tools(tools_list()) } else { tools_list() };
+            let tools = if mcp::desktop_client() { mcp::desktop_tools(tools_list(), team, alias) } else { tools_list() };
             Some(json!({"jsonrpc":"2.0","id":id,"result":{"tools":tools}}))
         }
         "tools/call" => {
