@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use rusqlite::Connection;
-use crate::{desktop, hygiene, log, mcp, pair, plugin, pool, release, wake};
+use crate::{desktop, files, hygiene, log, mcp, pair, plugin, pool, release, wake};
 use crate::identity::{alias_env, team_env, tool_create_team, tool_delete_team, tool_guest, tool_peers, tool_register, tool_rename_team, tool_unregister};
 use crate::mailbox::{tool_peek, tool_prune, tool_sync, tool_tasks};
 use crate::db::{db_path, open_db};
@@ -21,7 +21,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
         "register"          => tool_register(conn, team, alias, args),
         "send"              => match hygiene::validate_send(args) {
                                    Some(refusal) => Ok(refusal),
-                                   None          => pool::send(conn, team, alias, args),
+                                   None          => files::with_files(args, |a| pool::send(conn, team, alias, a)),
                                },
         "poll"              => pool::poll(conn, team, alias),
         "pool_join"         => pool::tool_pool_join(conn, team, alias, args),
@@ -88,7 +88,11 @@ pub(crate) fn tools_list() -> Value {
                 "body":    {"type":"string"},
                 "type":    {"type":"string","enum":["task","status","message"]},
                 "state":   {"type":"string","enum":["submitted","working","completed","failed","info"]},
-                "task_id": {"type":"string","description":"reuse to update an existing task"}
+                "task_id": {"type":"string","description":"reuse to update an existing task"},
+                "files":   {"type":"array","description":"text files to send along, such as HTML, CSS, SVG or JSON. They are saved on this machine and the recipient gets their paths; a desktop chat gets their text",
+                            "items":{"type":"object","required":["name","content"],"properties":{
+                                "name":{"type":"string","description":"file name without folders, such as login.html"},
+                                "content":{"type":"string","description":"the whole text of the file"}}}}
             }}
         },
         {

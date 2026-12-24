@@ -159,6 +159,7 @@ pub(crate) fn tool(conn: &Connection, team: &str, alias: &str, name: &str, args:
             "to": args["to"], "delivered_to": out["to"], "id": out["id"],
             "type": args["type"], "state": args["state"], "task_id": out["task_id"],
             "body_bytes": args["body"].as_str().map(str::len),
+            "files": args["files"].as_array().map(Vec::len),
         })),
         "poll" => {
             let ids: Vec<i64> = out["messages"].as_array().into_iter().flatten()

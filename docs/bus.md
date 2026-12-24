@@ -56,6 +56,8 @@ After the user renames the session, call `pool_join` again so the pool sees the 
 
 A message that ends with a reply line gives a ticket address (`team/alias~t-<id>`): answer there, once. As a worker, your external sends get such a line and the reply comes back to you.
 
+`files` sends text files along, a list of `{name, content}`: up to 20 files, 512 KB each. They are saved in `~/.agent-bus/files/` and the message ends with their paths. A desktop chat gets their text instead. Another session in Claude Code can usually read your files itself, so a path in the body is enough there.
+
 `type: "task"` tracks a work request with a lifecycle (`submitted`, `working`, `completed`, `failed`); reuse its `task_id` to update it.
 
 ## peers
@@ -68,7 +70,7 @@ Agents join at any time, so a roster you read earlier is stale. Before concludin
 
 A chat of the Claude desktop app, for example one that designs an artifact, can work with one agent. When the user asks for that, call `connect_chat` and show them the line it returns. They paste it into the chat, and the chat writes to you once it is connected. Call `connect_chat` only when the user asks.
 
-The chat sees only what you write, so put sizes, texts and decisions in the message. Get its designs over the bus too: ask for the HTML and CSS of one screen at a time instead of opening the artifact through `claude-artifacts`. Send one request at a time, say what should come back, then go on or end your turn: new mail is announced. It is woken only while it is the open chat in the app, so mail can wait. Don't send it twice. `connect_chat(remove: "team/alias")` ends the connection.
+The chat sees only what you write, so put sizes, texts and decisions in the message. Get its designs over the bus too: ask for the HTML and CSS of one screen at a time, sent as files, instead of opening the artifact through `claude-artifacts`. Send one request at a time, say what should come back, then go on or end your turn: new mail is announced. It is woken only while it is the open chat in the app, so mail can wait. Don't send it twice. `connect_chat(remove: "team/alias")` ends the connection.
 
 ## when the tools are missing
 

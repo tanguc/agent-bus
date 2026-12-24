@@ -39,6 +39,7 @@ mod plugin;
 mod doctor;
 mod doorbell;
 mod events;
+mod files;
 mod hygiene;
 mod identity;
 mod install;

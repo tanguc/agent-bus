@@ -71,7 +71,7 @@ Every command accepts `--help`, and most print the raw JSON object with `--json`
 |---|---|
 | `register(card?, ephemeral?, as?, ttl?)` | register or refresh this agent; `ephemeral:true` claims a `tmp/` guest |
 | `guest(card?, as?, ttl?)` | claim `tmp/<alias>`; rebinds the MCP identity when the boot identity is claimable |
-| `send(to, body, type?, state?, task_id?)` | send a message; warns when an alias exists in several teams |
+| `send(to, body, files?, type?, state?, task_id?)` | send a message, with text files if needed; warns when an alias exists in several teams |
 | `poll()` | fetch new messages, advance the cursor, return the active `team/alias` |
 | `peek(limit?, task_id?, since_id?)` | read-only view of recent messages or one task thread, with `read_by` |
 | `tasks(filter?, limit?)` | one row per `task_id` with its latest state |
@@ -156,6 +156,7 @@ In Claude Code you can skip the Monitor entirely: `install` wires it for new rep
   bus.db                          messages, cursors, receipts, peers, teams, pool tables, procs, meta
   events.jsonl[.N]                event log (send, poll, cursor moves, refusals; no bodies)
   wait/<claude-pid>.json           state of the wake hook waiter for one Claude Code process
+  files/<id>/                     files sent with a message, listed at its end
   inbox/<team>/<alias>.flag       unread count, read by the doorbell
   inbox/<team>/<alias>.watcher.pid  the persistent doorbell that owns the identity
 ```

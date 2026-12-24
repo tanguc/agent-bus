@@ -485,8 +485,9 @@ pub(crate) fn tool_prune(conn: &Connection, args: &Value) -> rusqlite::Result<Va
         "DELETE FROM receipts WHERE message_id NOT IN (SELECT id FROM messages)",
         [],
     )?;
+    let files = crate::files::sweep(conn, std::time::Duration::from_secs(3600));
     let gone = expire_guests(conn).unwrap_or(0);
-    Ok(json!({"ok": true, "deleted": n, "days": days, "deleted_guests": gone}))
+    Ok(json!({"ok": true, "deleted_files": files, "deleted": n, "days": days, "deleted_guests": gone}))
 }
 
 // detect (and with fix, reconcile) bus state left dangling by deletions/renames:

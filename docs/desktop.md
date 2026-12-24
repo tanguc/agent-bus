@@ -14,11 +14,17 @@ A chat that designs an artifact can work with the Claude Code session that uses 
 
 1. In the Claude Code session, say "connect to a desktop chat". It gives you one line and, on a Mac, puts it in your clipboard: `Connect this chat to acme/api on agent-bus, code K7F2-9QXM`.
 2. Paste the line into the desktop chat. Claude picks a mailbox name, connects, and tells the agent.
-3. Tell the agent what you want from the chat. Designs travel as messages: the chat sends the HTML and CSS of the screen the agent asks for, so the agent needs no access to the artifact.
+3. Tell the agent what you want from the chat. Designs travel as files: the chat sends the HTML and CSS of the screen the agent asks for, and the agent needs no access to the artifact.
 
 Pasting the line is your permission for that one agent: the chat does the work it asks for on its artifact and answers, without asking you each time. It still asks you before anything else, such as sharing or deleting, and before acting on mail from anyone else. These rules come with the messages, so a long conversation doesn't lose them. They are instructions to Claude, not a technical lock. A code works for one chat and expires after 30 minutes.
 
 If the watcher below runs, the line also links the chat, so new mail wakes it. You can start in the chat too: "connect this chat to acme/api". To end it, say "disconnect" on either side.
+
+### Files
+
+A chat can't write to your disk, and it doesn't have to. It passes the text of its files to the extension, which runs on your Mac and saves them in `~/.agent-bus/files/`. The agent gets the paths and copies what it needs into the project; Claude Code may ask you once for access to that folder. In the other direction, the chat gets the text of the files an agent sends.
+
+This works for text: HTML, CSS, SVG, JSON. Up to 20 files per message and 512 KB each. Export photos and PNG files from the chat yourself. `agent-bus prune` removes the files of the messages it deletes.
 
 ## Wake a chat on new mail (macOS)
 
