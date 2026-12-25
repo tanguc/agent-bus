@@ -17,6 +17,7 @@ const LINE: &str = "check your mailbox (automatic: new mail arrived, this answer
 const LINE_ANSWER: &str = "check your mailbox (automatic: the user's answer arrived)";
 // sends a folder that was added. the app attaches it to the next message only
 const LINE_FOLDER: &str = "I share this folder with you (automatic: what to do with it comes by mail)";
+pub(crate) const BOX_OPEN: &str = "the Claude app shows a box there that waits for a click on Allow or Cancel";
 const CODE_TTL_MS: i64 = 30 * 60_000;
 const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -73,6 +74,15 @@ fn codes_dir() -> PathBuf { dir().join("codes") }
 fn state_path() -> PathBuf { dir().join("state") }
 fn versions_path() -> PathBuf { dir().join("versions.json") }
 fn links_path() -> PathBuf { dir().join("links.json") }
+
+// whether the user has not been told about this mail yet, also by a watcher before this one
+fn news(mailbox: &str, top: i64) -> bool {
+    let p = dir().join("told.json");
+    let mut told: HashMap<String, i64> = fs::read_to_string(&p).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    if told.insert(mailbox.into(), top) == Some(top) { return false; }
+    let _ = crate::identity::write_json_atomic(&p, &json!(told));
+    true
+}
 
 fn links() -> HashMap<String, String> {
     fs::read_to_string(links_path()).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
@@ -318,7 +328,6 @@ pub(crate) mod os {
     const BUSY_OTHER: &str = "claude is busy in the chat that is open";
     const STILL_HIDDEN: &str = "its window could not be brought up";
     const DID_NOT_OPEN: &str = "the chat did not open from the sidebar";
-    const BOX_OPEN: &str = "the Claude app shows a box there that waits for your click";
     const NOT_TAKEN: &str = "the app did not take the line";
     const PANEL: &str = "open-panel";
     const PATH_WINDOW: &str = "GoToWindow";
@@ -654,7 +663,7 @@ pub(crate) mod os {
 
         // everything up to the last click: the window shows the folder, this is its Open button
         fn show_folder(&self, folder: &str) -> Result<Element, &'static str> {
-            if self.panel().is_some() { return Err("a window is open in that chat already"); }
+            if self.panel().is_some() { return Err(BOX_OPEN); }
             if let Some(w) = self.page.child("AXWindow") { w.perform("AXRaise"); }
             self.app.set_flag("AXFrontmost", true);
             until(8000, || self.app.flag("AXFrontmost").then_some(())).ok_or(STILL_HIDDEN)?;
@@ -1013,7 +1022,7 @@ pub(crate) mod os {
                     }
                     Err(why) => {
                         if last_reason.insert(mailbox.clone(), why) != Some(why) { say(&format!("{}: {}", mailbox, why)); }
-                        if c.should_notify(top, now_ms()) {
+                        if c.should_notify(top, now_ms()) && news(&mailbox, top) {
                             notify(&format!("New mail for {}", mailbox), &format!("Not delivered yet: {}.", why));
                         }
                     }
@@ -1207,6 +1216,13 @@ mod tests {
         assert!(c.should_notify(5, 1_000 + NOTIFY_AFTER_MS));
         assert!(!c.should_notify(5, 900_000));
         assert!(c.should_notify(6, 900_000));
+    }
+
+    #[test]
+    fn a_restart_does_not_repeat_a_notification() {
+        fs::create_dir_all(dir()).unwrap();
+        let m = format!("home/{}", short_id());
+        assert_eq!([news(&m, 5), news(&m, 5), news(&m, 6), news("home/other", 6)], [true, false, true, true]);
     }
 
     #[test]

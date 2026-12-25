@@ -206,6 +206,10 @@ pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args
         if why == ADDING {
             return Ok(refuse("still_adding", why.into(), vec!["call share_folder again in a minute with the same folder: it says already once the folder is there".into()]));
         }
+        // often the box for this same folder, from a call before
+        if why == chat_wake::BOX_OPEN {
+            return Ok(refuse("waits_for_user", why, vec!["tell the user to look at that chat: if the box asks to allow the folder, they click Allow and it is shared. don't call this again for it".into()]));
+        }
         return Ok(refuse("not_added", why, vec![by_hand(&chat, &folder)]));
     }
     Ok(out)
