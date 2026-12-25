@@ -89,7 +89,7 @@ pub(crate) fn tools_list() -> Value {
             "inputSchema": {"type":"object","required":["chat","folder"],"properties":{
                 "chat":   {"type":"string","description":"team/alias of the desktop chat"},
                 "folder": {"type":"string","description":"full path. the chat can read and change everything in it and below"},
-                "again":  {"type":"boolean","description":"add it again when the chat says it can't see a folder that was added before"}
+                "again":  {"type":"boolean","description":"add it again: the chat says it can't see a folder that was added before, or the user clicked Cancel and now wants it after all"}
             }}
         },
         {

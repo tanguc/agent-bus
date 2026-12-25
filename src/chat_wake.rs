@@ -18,6 +18,13 @@ const LINE_ANSWER: &str = "check your mailbox (automatic: the user's answer arri
 // sends a folder that was added. the app attaches it to the next message only
 const LINE_FOLDER: &str = "I share this folder with you (automatic: what to do with it comes by mail)";
 pub(crate) const BOX_OPEN: &str = "the Claude app shows a box there that waits for a click on Allow or Cancel";
+const REFUSED: &str = "you did not allow the folder there: remove it from the message box, then mail gets through again";
+// what became of a folder after Open. the texts go into the approvals table
+pub(crate) const ASKED: &str = "the app asked the user";
+pub(crate) const ATTACHED: &str = "waits in the message box";
+// the app gives up on the message after 90 s, and a later Allow doesn't send it any more
+const SLOW_CLICK_MS: i64 = 85_000;
+const REFUSED_MS: i64 = 30 * 60_000;
 const CODE_TTL_MS: i64 = 30 * 60_000;
 const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -64,6 +71,7 @@ const ADD_FOLDER: &[&str] = &[
     "Tambahkan folder", "Aggiungi cartella", "フォルダを追加", "폴더 추가", "Adicionar pasta",
 ];
 
+fn ours(text: &str) -> bool { [LINE, LINE_ANSWER, LINE_FOLDER].contains(&text) }
 fn is_box(l: &str) -> bool { LABELS.iter().any(|(b, _, _)| *b == l) }
 fn is_stop(l: &str) -> bool { LABELS.iter().any(|(_, s, _)| *s == l) }
 fn is_send(l: &str) -> bool { LABELS.iter().any(|(_, _, s)| s.contains(&l)) }
@@ -208,6 +216,36 @@ struct Chat {
     // no try before this time, and why the last one failed
     held: i64,
     why: &'static str,
+    consent: Consent,
+}
+
+// the box "Allow Claude to access this folder?" of one chat. Cancel leaves the folder and our
+// line in the message box, and sending again would open the box again, so a no has to be kept
+#[derive(Default)]
+struct Consent { since: i64, again: bool, refused: i64, chip: bool }
+
+#[derive(Debug, PartialEq)]
+enum Consented { Open, No, StillNo, Free }
+
+impl Consent {
+    // `left`: our line is still in the message box, `chip`: a folder we added is too
+    fn look(&mut self, open: bool, left: bool, chip: bool, now: i64) -> Consented {
+        if open {
+            if self.since == 0 { self.since = now; }
+            return Consented::Open;
+        }
+        if self.refused > 0 {
+            if if self.chip { chip } else { now - self.refused < REFUSED_MS } { return Consented::StillNo; }
+            *self = Consent::default();
+        }
+        let since = std::mem::take(&mut self.since);
+        if !left { self.again = false; }
+        if since == 0 || !left { return Consented::Free; }
+        // it may have been a late Allow. if not, the box comes once more
+        if now - since >= SLOW_CLICK_MS && !self.again { self.again = true; return Consented::Free; }
+        *self = Consent { refused: now, chip, ..Default::default() };
+        Consented::No
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -562,7 +600,7 @@ pub(crate) mod os {
             if self.button(is_stop) && waited < OLD_ANSWER_MS { return Err(BUSY); }
             let input = self.input()?;
             let value = input.text("AXValue");
-            if !value.trim().is_empty() && value.trim() != line { return Err(DRAFT); }
+            if !value.trim().is_empty() && value.trim() != line && !ours(value.trim()) { return Err(DRAFT); }
             input.set_text("AXValue", line);
             nap(1000);
             input.set_flag("AXFocused", true);
@@ -579,7 +617,7 @@ pub(crate) mod os {
             let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
             // our own line may be left from a try that failed
-            if !value().is_empty() && value() != line { return Err(DRAFT); }
+            if !value().is_empty() && value() != line && !ours(&value()) { return Err(DRAFT); }
             // the user may be typing somewhere else in the app, in an artifact for example
             if self.app.flag("AXFrontmost") && !input.flag("AXFocused") {
                 let typing = self.app.child("AXFocusedUIElement")
@@ -609,17 +647,18 @@ pub(crate) mod os {
     // adds a folder to a chat with the clicks the user would make: +, Add folder, the path,
     // Open. the user said yes to the agent that asked (share_folder in approve.rs). the window of macOS
     // takes the path only from the keyboard, so the app has to be in front for some seconds.
-    // true when the app then asks the user to allow it. that box is for the user alone: it is
+    // ASKED when the app then asks the user to allow it. that box is for the user alone: it is
     // the one step no agent can take, so it stays in front and nothing here clicks it
-    fn add_folder(shown: &[Page], chat: &str, folder: &str, resting: &dyn Fn(i32) -> bool) -> Result<bool, &'static str> {
+    fn add_folder(shown: &[Page], chat: &str, folder: &str, resting: &dyn Fn(i32) -> bool) -> Result<Option<&'static str>, &'static str> {
         let before = Element::front_app();
         // the user agreed to it just now and expects the window to change
         let r = reach(shown, chat, true, resting).and_then(|p| {
             let r = p.choose_folder(folder);
-            if r.is_err() { p.close_panel(); }
+            // a box that was there before is not ours to close
+            if r.is_err() && r != Err(BOX_OPEN) { p.close_panel(); }
             r.map(|_| p.send_folder())
         });
-        if let Some(b) = before.filter(|_| r != Ok(true)) { b.set_flag("AXFrontmost", true); }
+        if let Some(b) = before.filter(|_| r != Ok(Some(ASKED))) { b.set_flag("AXFrontmost", true); }
         r
     }
 
@@ -696,21 +735,40 @@ pub(crate) mod os {
             }).ok_or("the folder window did not show that folder")
         }
 
-        // whether the app asks the user now. with a draft or an answer in progress the folder
-        // stays attached and goes out with the next message
-        fn send_folder(&self) -> bool {
-            let Ok(input) = self.input() else { return false };
-            if self.button(is_stop) || self.asking() || !input.text("AXValue").trim().is_empty() { return false; }
+        // for Consent: the box is open, our line is in the message box, one of these folders is
+        fn consent(&self, folders: &[String]) -> (bool, bool, bool) {
+            let left = self.input().map(|i| ours(i.text("AXValue").trim())).unwrap_or(false);
+            // "Remove <name>" in every language
+            let chip = folders.iter().filter_map(|f| f.rsplit('/').next()).any(|name| {
+                !all(&self.page, &|role, e| role == "AXButton" && [e.text("AXTitle"), e.text("AXDescription")].iter()
+                    .any(|t| t.contains(name) && t.trim() != name)).is_empty()
+            });
+            (self.panel().is_some(), left, chip)
+        }
+
+        fn clear_line(&self) {
+            if let Ok(i) = self.input() { if ours(i.text("AXValue").trim()) { i.set_text("AXValue", ""); } }
+        }
+
+        // with a draft or an answer in progress the folder stays attached and goes out with
+        // the next message
+        fn send_folder(&self) -> Option<&'static str> {
+            let Ok(input) = self.input() else { return Some(ATTACHED) };
+            if self.button(is_stop) || self.asking() || !input.text("AXValue").trim().is_empty() { return Some(ATTACHED); }
             input.set_text("AXValue", LINE_FOLDER);
             nap(500);
             input.set_flag("AXFocused", true);
             nap(300);
-            if input.text("AXValue").trim() != LINE_FOLDER || !input.flag("AXFocused") { return false; }
-            ax::press_return(self.pid);
-            until(10_000, || {
-                if self.panel().is_some() { return Some(true); }
-                input.text("AXValue").trim().is_empty().then_some(false)
-            }).unwrap_or(false)
+            if input.text("AXValue").trim() == LINE_FOLDER && input.flag("AXFocused") && self.button(is_send) {
+                ax::press_return(self.pid);
+                let sent = until(10_000, || {
+                    if self.panel().is_some() { return Some(Some(ASKED)); }
+                    input.text("AXValue").trim().is_empty().then_some(None)
+                });
+                if let Some(s) = sent { return s; }
+            }
+            self.clear_line();
+            Some(ATTACHED)
         }
 
         fn close_panel(&self) {
@@ -947,8 +1005,12 @@ pub(crate) mod os {
                 let r = links().get(&mailbox).ok_or("that chat is not linked").and_then(|chat| add_folder(&first_pages(&apps()), chat, &folder, &resting));
                 say(&format!("folder for {}: {}", mailbox, r.err().unwrap_or("added")));
                 match r {
-                    Ok(true) => notify(&format!("Click Allow to share a folder with {}", mailbox), &format!("The Claude app asks about {}", folder)),
-                    Ok(false) => notify(&format!("Folder added for {}", mailbox), &format!("This chat can now read and change {}", folder)),
+                    Ok(Some(ASKED)) => {
+                        chats.entry(mailbox.clone()).or_default().consent = Consent { since: now_ms(), ..Default::default() };
+                        notify(&format!("Click Allow to share a folder with {}", mailbox), &format!("The Claude app asks about {}", folder));
+                    }
+                    Ok(Some(_)) => notify(&format!("Folder ready for {}", mailbox), &format!("{} goes out with the next message there. Then click Allow.", folder)),
+                    Ok(None) => notify(&format!("Folder added for {}", mailbox), &format!("This chat can now read and change {}", folder)),
                     Err(_) => {}
                 }
                 crate::approve::folder_done(&conn, id, r);
@@ -999,8 +1061,22 @@ pub(crate) mod os {
                         let resting = |pid: i32| woke_at.get(&pid).map(|t| now_ms() - t > REST_MS).unwrap_or(true);
                         reach(&shown, &chat, away(), &resting).and_then(|p| {
                             moved = !was;
+                            let (open, left, chip) = p.consent(&crate::approve::folders(&conn, &mailbox, true));
+                            match c.consent.look(open, left, chip, now_ms()) {
+                                Consented::Open => return Err(BOX_OPEN),
+                                Consented::StillNo => return Err(REFUSED),
+                                Consented::No => {
+                                    p.clear_line();
+                                    crate::approve::folder_answered(&conn, &mailbox, false);
+                                    return Err(REFUSED);
+                                }
+                                Consented::Free => {}
+                            }
+                            let seen = p.usable();
                             let r = p.wake(&line(answer), waited, answer);
                             let v = version_of(p.pid, &mut app_versions);
+                            if r == Err(BOX_OPEN) { c.consent.look(true, true, chip, now_ms()); }
+                            if r.is_ok() && seen { crate::approve::folder_answered(&conn, &mailbox, true); }
                             if r.is_ok() { save_version(&v, WORKS); woke_at.insert(p.pid, now_ms()); }
                             // the page may have changed since the last look
                             if r == Err(NO_BOX) { next_check = 0; let _ = forget_check(&v); }
@@ -1216,6 +1292,29 @@ mod tests {
         assert!(c.should_notify(5, 1_000 + NOTIFY_AFTER_MS));
         assert!(!c.should_notify(5, 900_000));
         assert!(c.should_notify(6, 900_000));
+    }
+
+    #[test]
+    fn a_no_to_the_folder_is_not_asked_again() {
+        use Consented::*;
+        let mut c = Consent::default();
+        // no box, also with a line left from a try that failed
+        assert_eq!([c.look(false, false, false, 1), c.look(false, true, false, 2)], [Free, Free]);
+        // allowed: the message went out
+        assert_eq!([c.look(true, true, true, 1_000), c.look(false, false, false, 5_000)], [Open, Free]);
+        // cancelled: quiet until the folder is taken out
+        assert_eq!([c.look(true, true, true, 10_000), c.look(false, true, true, 15_000)], [Open, No]);
+        assert_eq!([c.look(false, false, true, 16_000), c.look(false, false, true, 90_000_000)], [StillNo, StillNo]);
+        assert_eq!(c.look(false, false, false, 90_000_001), Free);
+        // a slow click may have been Allow: once more, and then a no is a no
+        let t = 100_000_000;
+        assert_eq!([c.look(true, true, true, t), c.look(true, true, true, t + 200_000), c.look(false, true, true, t + 200_001)], [Open, Open, Free]);
+        assert_eq!([c.look(true, true, true, t + 200_100), c.look(false, true, true, t + 900_000)], [Open, No]);
+        // a folder we don't know by name: the wait ends by itself
+        let mut c = Consent::default();
+        assert_eq!([c.look(true, true, false, 1_000), c.look(false, true, false, 2_000), c.look(false, false, false, 3_000)], [Open, No, StillNo]);
+        assert_eq!(c.look(false, false, false, 2_000 + REFUSED_MS), Free);
+        assert!(ours(LINE_FOLDER) && !ours("my own text"));
     }
 
     #[test]

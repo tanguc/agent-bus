@@ -185,9 +185,18 @@ pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args
     let mut out = json!({"ok": true, "chat": chat, "folder": folder, "next": [
         "send the chat a message with the names of the files it should open there and what to do with them",
         "to share more later, put files in this folder and tell the chat. the chat can save files there for you too"]});
-    if folders(conn, &chat).contains(&folder) && !args["again"].as_bool().unwrap_or(false) {
-        out["already"] = json!(true);
-        return Ok(out);
+    let last: Option<(String, Option<String>)> = conn.query_row(
+        "SELECT status, question FROM approvals WHERE kind='folder' AND chat=?1 AND answer=?2 AND status IN ('added', 'declined') ORDER BY id DESC LIMIT 1",
+        params![chat, folder], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    match last.filter(|_| !args["again"].as_bool().unwrap_or(false)) {
+        Some((s, _)) if s == "declined" => return Ok(refuse("user_declined", "the user clicked Cancel when the Claude app asked about this folder".into(),
+            vec!["tell the user, and leave it at that. only if they now say they want it after all, call this again with again: true".into()])),
+        Some((_, note)) => {
+            out["already"] = json!(true);
+            if let Some(w) = note.and_then(|n| waits(&n)) { out["waits_for_user"] = json!(w); }
+            return Ok(out);
+        }
+        None => {}
     }
     if let Some(p) = chat_wake::problem(Some(&chat)).filter(|_| !cfg!(test)) {
         return Ok(refuse("nobody_to_click", p, vec![by_hand(&chat, &folder)]));
@@ -199,9 +208,7 @@ pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args
         params![chat, folder, now_ms() - 5 * CLICK_MS], |x| x.get(0)).optional()?;
     let id = match busy { Some(id) => id, None => { save(conn, &r, "waiting", None)?; conn.last_insert_rowid() } };
     let done = clicked(conn, id)?;
-    if done == Ok(true) {
-        out["waits_for_user"] = json!("the Claude app now asks the user \"Allow Claude to access this folder?\". Tell them to click Allow there: until then the chat has no folder and gets no mail. Nobody else may click it.");
-    }
+    if let Ok(Some(w)) = done.as_ref().map(|n| n.as_deref().and_then(waits)) { out["waits_for_user"] = json!(w); }
     if let Err(why) = done {
         if why == ADDING {
             return Ok(refuse("still_adding", why.into(), vec!["call share_folder again in a minute with the same folder: it says already once the folder is there".into()]));
@@ -215,6 +222,15 @@ pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args
     Ok(out)
 }
 
+// what the user still has to do for a folder with this note
+fn waits(note: &str) -> Option<&'static str> {
+    match note {
+        chat_wake::ASKED => Some("the Claude app asks the user \"Allow Claude to access this folder?\". Tell them to click Allow there: until then the chat has no folder and gets no mail. Nobody else may click it."),
+        chat_wake::ATTACHED => Some("the folder is in the message box of that chat and goes out with the next message there, so send the chat your message now. The Claude app then asks the user \"Allow Claude to access this folder?\": tell them to click Allow. Nobody else may click it."),
+        _ => None,
+    }
+}
+
 fn by_hand(chat: &str, folder: &str) -> String {
     format!("the user can add it themselves: in the chat {} click +, then Add folder, and choose {}", chat, folder)
 }
@@ -222,15 +238,15 @@ fn by_hand(chat: &str, folder: &str) -> String {
 const ADDING: &str = "this Mac is slow right now and the folder is still being added";
 
 // the watcher holds the permission to click, so it does that part
-// true when the app asks the user to allow it
-fn clicked(conn: &Connection, id: i64) -> rusqlite::Result<Result<bool, String>> {
+// with a note when the user still has to do something
+fn clicked(conn: &Connection, id: i64) -> rusqlite::Result<Result<Option<String>, String>> {
     let end = now_ms() + CLICK_MS;
     loop {
         #[cfg(test)]
         if let Some((n, _, _)) = next_folder(conn) { folder_done(conn, n, CLICK.with(|c| c.get())); }
         let (status, why): (String, Option<String>) = conn.query_row("SELECT status, question FROM approvals WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         match status.as_str() {
-            "added" => return Ok(Ok(why.is_some())),
+            "added" => return Ok(Ok(why)),
             "failed" => return Ok(Err(why.unwrap_or_default())),
             _ if now_ms() > end => {
                 let n = conn.execute("UPDATE approvals SET status='failed', question='nobody took it' WHERE id=?1 AND status='waiting'", [id])?;
@@ -250,14 +266,21 @@ pub(crate) fn next_folder(conn: &Connection) -> Option<(i64, String, String)> {
     (n == 1).then_some(row)
 }
 
-pub(crate) fn folder_done(conn: &Connection, id: i64, r: Result<bool, &str>) {
-    let (status, note) = match r { Ok(false) => ("added", None), Ok(true) => ("added", Some("the app asked the user")), Err(why) => ("failed", Some(why)) };
+pub(crate) fn folder_done(conn: &Connection, id: i64, r: Result<Option<&str>, &str>) {
+    let (status, note) = match r { Ok(note) => ("added", note), Err(why) => ("failed", Some(why)) };
     let _ = conn.execute("UPDATE approvals SET status=?2, question=?3 WHERE id=?1", params![id, status, note]);
 }
 
-// folders the user opened to a chat
-pub(crate) fn folders(conn: &Connection, chat: &str) -> Vec<String> {
-    let Ok(mut s) = conn.prepare("SELECT DISTINCT answer FROM approvals WHERE kind='folder' AND status='added' AND chat=?1") else { return vec![] };
+// what the user clicked in the app, as far as the watcher can see it
+pub(crate) fn folder_answered(conn: &Connection, chat: &str, allowed: bool) {
+    let _ = conn.execute("UPDATE approvals SET status=?2, question=NULL WHERE kind='folder' AND status='added' AND question IS NOT NULL AND chat=?1",
+        params![chat, if allowed { "added" } else { "declined" }]);
+}
+
+// folders the user opened to a chat, or also those they said no to
+pub(crate) fn folders(conn: &Connection, chat: &str, declined: bool) -> Vec<String> {
+    let q = format!("SELECT DISTINCT answer FROM approvals WHERE kind='folder' AND status IN ('added'{}) AND chat=?1", if declined { ", 'declined'" } else { "" });
+    let Ok(mut s) = conn.prepare(&q) else { return vec![] };
     let rows = s.query_map([chat], |r| r.get(0)).map(|r| r.flatten().collect());
     rows.unwrap_or_default()
 }
@@ -291,7 +314,7 @@ pub(crate) fn connected_on_mac(conn: &Connection, chat: &str, agent: &str) -> bo
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static CLICK: std::cell::Cell<Result<bool, &'static str>> = const { std::cell::Cell::new(Ok(false)) };
+    pub(crate) static CLICK: std::cell::Cell<Result<Option<&'static str>, &'static str>> = const { std::cell::Cell::new(Ok(None)) };
     pub(crate) static BOX: std::cell::RefCell<(Verdict, Vec<String>)> = const { std::cell::RefCell::new((Verdict::Unavailable, vec![])) };
 }
 
@@ -524,10 +547,19 @@ mod tests {
         CLICK.with(|k| k.set(Err("no menu")));
         let r = share();
         assert!(r["error"] == "not_added" && r["why"] == "no menu", "{}", r);
-        CLICK.with(|k| k.set(Ok(true)));
+        CLICK.with(|k| k.set(Ok(Some(chat_wake::ASKED))));
         let r = share();
         assert!(r["folder"] == real.as_str() && r["waits_for_user"].as_str().unwrap().contains("Allow"), "{}", r);
-        assert_eq!(share()["already"], true);
+        let r = share();
+        assert!(r["already"] == true && r["waits_for_user"].is_string(), "{}", r);
+        // Cancel in the app: not shared, and not asked again without a new yes
+        folder_answered(&c, "home/bar", false);
+        assert!(folders(&c, "home/bar", false).is_empty());
+        assert_eq!(share()["error"], "user_declined");
+        agent(&c, "share_folder", json!({"chat":"home/bar","folder":dir,"again":true}));
+        folder_answered(&c, "home/bar", true);
+        let r = share();
+        assert!(r["already"] == true && r["waits_for_user"].is_null(), "{}", r);
         assert!(boxes().is_empty() && next_folder(&c).is_none());
         answer_with(Verdict::Yes);
         agent(&c, "connect_chat", json!({"chat":"home/bar"}));

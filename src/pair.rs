@@ -191,7 +191,7 @@ pub(crate) fn annotate_chat(conn: &Connection, team: &str, alias: &str, out: &mu
         let how = if approve::connected_on_mac(conn, &chat, &agent) { CONNECTED_ON_MAC } else { "" };
         out["partner"] = json!(format!("{}{}", chat_rules(&agent), how));
     }
-    let folders = approve::folders(conn, &chat);
+    let folders = approve::folders(conn, &chat, false);
     if partner && !folders.is_empty() { out["shared_folders"] = json!({"folders": folders, "rule": FOLDER_RULE}); }
     if others { out["not_from_partner"] = json!(CHAT_OTHERS.replace("{agent}", &agent)); }
 }
