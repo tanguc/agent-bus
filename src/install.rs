@@ -172,7 +172,7 @@ pub(crate) fn basename(path: &str) -> String {
         .unwrap_or_else(|| "agent".into())
 }
 
-fn choose_team(conn: &Connection, default: &str) -> String {
+pub(crate) fn choose_team(conn: &Connection, default: &str) -> String {
     let teams = list_teams(conn);
     if teams.is_empty() {
         return ask_text("Team (logical group)", default, Some("first team — pick a name (e.g. astrub)"));

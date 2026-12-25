@@ -19,6 +19,7 @@ Setup and health:
 |---|---|
 | `agent-bus`, `setup` | interactive first-time setup |
 | `install [--tool --team --alias --repo [--card ..]]` | non-interactive installer |
+| `install-extension [app] [--team t --as a]` | macOS: put the extension into an open Claude desktop app ([desktop.md](desktop.md)) |
 | `install-hook` | add a global SessionStart drift check to `~/.claude/settings.json` (backs the file up first) |
 | `doctor [--team t --as a] [--quiet] [--repair]` | health and config drift; `--repair` recreates a missing or mismatched `.mcp.json`, the session hook and the bootstrap block |
 | `whoami` | identity, db path, where the config came from |

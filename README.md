@@ -41,14 +41,13 @@ Claude suggests an address such as `acme/api` and asks you to confirm it. That w
 
 ### Claude desktop app
 
-Desktop chats use an extension instead of the plugin, because chats don't run a plugin's local tools. It isn't available for download yet. To build it on a Mac, with Rust and Node installed:
+Desktop chats use an extension instead of the plugin, because chats don't run a plugin's local tools. On a Mac with agent-bus installed (step 1 above), open the app and run:
 
 ```sh
-git clone https://github.com/tanguc/agent-bus && cd agent-bus
-scripts/dist.sh     # writes target/dist/agent-bus-<version>.mcpb
+agent-bus install-extension
 ```
 
-In the app, open Settings > Extensions > Advanced settings > Install extension and pick the file. It asks for a team and an alias, such as `acme` and `desktop`. Then say "join the bus as landing-page" in a chat to give that chat its own address. [More about the desktop app](docs/desktop.md).
+It asks for a team, clicks through the app's install windows for you and switches the extension on. That takes about 10 seconds. Then say "join the bus as landing-page" in a chat to give that chat its own address. [More about the desktop app](docs/desktop.md).
 
 ### Codex, Copilot and others
 

@@ -110,6 +110,11 @@ impl Element {
         Some(Element(e))
     }
 
+    // the app the user is in
+    pub(crate) fn front_app() -> Option<Element> {
+        Element(Cf::own(unsafe { AXUIElementCreateSystemWide() })?).child("AXFocusedApplication")
+    }
+
     fn get(&self, name: &str) -> Option<Cf> {
         let key = cfstr(name)?;
         let mut out: Ref = std::ptr::null();

@@ -702,7 +702,7 @@ pub(crate) const COMMANDS: &[&str] = &[
     "", "setup", "serve", "install", "send", "poll", "peek", "history", "tasks",
     "prune", "peers", "roster", "teams", "create-team", "delete-team",
     "rename-team", "register", "guest", "unregister", "whoami",
-    "doctor", "doorbell", "install-hook", "sync", "version", "--version", "-V",
+    "doctor", "doorbell", "install-hook", "install-extension", "sync", "version", "--version", "-V",
     "pool", "clean", "stats", "min-version", "wait", "wake", "chat-wake", "events",
 ];
 
@@ -744,6 +744,7 @@ pub(crate) fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "whoami"               => (&["team", "as"], 0),
         "doctor"               => (&["team", "as", "quiet", "repair"], 0),
         "install-hook"         => (&[], 0),
+        "install-extension"    => (&["team", "as"], 1),         // positional: app name
         "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
         "wait"                 => (&["team", "as", "session", "busy"], 0),
         "wake"                 => (&["team", "as", "json"], 1), // positional: on | off | status
@@ -796,6 +797,7 @@ pub(crate) fn usage() -> &'static str {
      whoami\n\
      doctor [--team t --as a] [--quiet] [--repair]   per-agent health + config drift;\n\
      \x20                            --repair recreates a missing/mismatched .mcp.json\n\
+     install-extension [app] [--team t --as a]   macOS: put the extension into an open Claude desktop app\n\
      install-hook                  add a global SessionStart drift-check to ~/.claude/settings.json\n\
      sync [--fix]                  find bus-wide orphans (dead recipients/cursors); --fix reconciles\n\
      clean [--fix]                 remove inbox leftovers (orphan flags, dead watcher pid files, empty\n\

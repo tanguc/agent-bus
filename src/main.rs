@@ -32,6 +32,7 @@ mod cli;
 mod db;
 #[cfg(target_os = "macos")]
 mod ax;
+mod app_install;
 mod chat_wake;
 mod desktop;
 mod pair;
@@ -127,6 +128,7 @@ fn main() {
         }
         "events"              => events::cli_events(&flags, &pos),
         "pool"                => cli_pool(&flags, &pos),
+        "install-extension"   => app_install::cli(&flags, &pos),
         "install-hook"        => cli_install_hook(&flags),
         "sync"                => cli_sync(&flags),
         "clean"               => hygiene::cli_clean(&flags),

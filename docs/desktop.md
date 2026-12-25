@@ -1,8 +1,17 @@
 # Claude desktop app
 
-The desktop extension gives chats in the Claude desktop app a mailbox. It includes the binary (macOS, Apple Silicon and Intel). `task dist` builds it into `target/dist/agent-bus-<version>.mcpb`.
+The desktop extension gives chats in the Claude desktop app a mailbox. It includes the binary. To install it, open the app and run:
 
-Open the file with the app you want it in. If you run several desktop apps, double-click opens the default one; in the others, install it from the app's extension settings. It asks for a team and an alias. That is the app's general mailbox, `acme/desktop` for example. Use a different alias in each app.
+```sh
+agent-bus install-extension                     # one Claude app is open
+agent-bus install-extension work --team acme    # several are: this one goes into "Claude Work"
+```
+
+The app has no command-line install, so this builds the extension file, opens it in the app and goes through the app's own windows: Install, the confirmation, team and alias, the second confirmation, and the switch. Running the command is your yes to those. It presses a button only when the window is about agent-bus and shows the team and alias you gave. The app comes to the front for about 10 seconds; leave it alone meanwhile. It needs the accessibility permission for your terminal (System Settings > Privacy & Security > Accessibility), and an app in English. In another language it leaves the install window open and says what to enter.
+
+Team and alias are the app's general mailbox, `acme/desktop` for example. Without `--team` the command asks for the team; use the one of the sessions the chats will talk to. The alias is `desktop`, or `desktop-work` when another Claude app has that name in the team already; `--as` sets your own. The command can be run again at any time: it does nothing when the extension is there and on, picks up where an interrupted run stopped, and with another `--team` or `--as` it renames the app's mailbox.
+
+`task dist` builds the extension as a file, `target/dist/agent-bus-<version>.mcpb`, for a Mac without agent-bus (Apple Silicon and Intel). Open it with the app you want it in: double-click opens the default one, `open -a "/Applications/Claude Work.app" <file>` another.
 
 All conversations in an app share one server process, so the server can't tell them apart. Each one picks a name: say "join the bus as landing-page" and it gets the mailbox `acme/landing-page`, which it passes as `as` on every poll and send. A name that exists already is refused until you confirm the takeover, which is also how a new conversation continues an old one. The general mailbox stays readable from any conversation, but nothing is sent from it.
 

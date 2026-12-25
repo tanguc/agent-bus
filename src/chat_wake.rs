@@ -241,7 +241,7 @@ fn claude_apps(list: &str) -> Vec<(i32, String)> {
 // whether an app has our extension running, from a list of "pid ppid command". two apps can
 // be open on one account, and only one of them has it
 #[cfg(any(target_os = "macos", test))]
-fn has_server(list: &str, app: i32) -> bool {
+pub(crate) fn has_server(list: &str, app: i32) -> bool {
     let rows: HashMap<i32, (i32, bool)> = list.lines().filter_map(|l| {
         let mut w = l.split_whitespace();
         let (pid, ppid) = (w.next()?.parse().ok()?, w.next()?.parse().ok()?);
@@ -285,7 +285,7 @@ mod os {
 }
 
 #[cfg(target_os = "macos")]
-mod os {
+pub(crate) mod os {
     use super::*;
     use crate::ax::{self, Element};
     use crate::{mailbox, release};
@@ -309,7 +309,7 @@ mod os {
     const NOT_TAKEN: &str = "the app did not take the line";
     const NO_PERMISSION: &str = "waiting for accessibility permission";
 
-    fn nap(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
+    pub(crate) fn nap(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
 
     // held for the life of the watcher; the file also carries its pid
     fn lock() -> Option<fs::File> {
@@ -318,7 +318,7 @@ mod os {
         if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 { Some(f) } else { None }
     }
 
-    pub(super) fn running() -> bool {
+    pub(crate) fn running() -> bool {
         dir().join("lock").exists() && lock().is_none()
     }
 
@@ -369,6 +369,14 @@ mod os {
 
     // pid and name, such as "Claude" or "Claude Work"
     fn named_apps() -> Vec<(i32, String)> {
+        bundles().into_iter().map(|(pid, bundle)| {
+            let name = bundle.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
+            (pid, name)
+        }).collect()
+    }
+
+    // pid and bundle path
+    pub(crate) fn bundles() -> Vec<(i32, String)> {
         // the bundle id is read once per process
         static KNOWN: Mutex<Option<HashMap<(i32, String), bool>>> = Mutex::new(None);
         let out = Command::new("/bin/ps").args(["-axww", "-o", "pid=,comm="]).output().map(|o| o.stdout).unwrap_or_default();
@@ -379,10 +387,7 @@ mod os {
         found.into_iter().filter(|k| *known.entry(k.clone()).or_insert_with(|| {
             let out = Command::new("/usr/bin/defaults").args(["read", &format!("{}/Contents/Info", k.1), "CFBundleIdentifier"]).output();
             out.map(|o| String::from_utf8_lossy(&o.stdout).trim() == BUNDLE_ID).unwrap_or(false)
-        })).map(|(pid, bundle)| {
-            let name = bundle.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
-            (pid, name)
-        }).collect()
+        })).collect()
     }
 
     // never looks inside a page it comes across: a chat holds its artifact as a page of its
@@ -397,14 +402,14 @@ mod os {
         }
     }
 
-    fn all(e: &Element, want: &dyn Fn(&str, &Element) -> bool) -> Vec<Element> {
+    pub(crate) fn all(e: &Element, want: &dyn Fn(&str, &Element) -> bool) -> Vec<Element> {
         let mut out = vec![];
         find(e, 0, want, &mut out);
         out
     }
 
     // `id` is empty for a page that is no chat, such as the one to start a new chat
-    struct Page { pid: i32, app: Element, page: Element, id: String }
+    pub(crate) struct Page { pid: i32, app: Element, pub(crate) page: Element, id: String }
 
     // Chromium stops updating a page nobody can see, and accessibility keeps showing how it
     // was: a new draft or an answer in progress would be missed. an app started with this option keeps such pages going
@@ -416,7 +421,7 @@ mod os {
     }
 
     // the claude.ai pages on screen, one per app window. a page that isn't shown isn't in the tree
-    fn pages(pids: &[i32]) -> Vec<Page> {
+    pub(crate) fn pages(pids: &[i32]) -> Vec<Page> {
         let mut out = vec![];
         for pid in pids {
             let Some(app) = Element::app(*pid) else { continue };
@@ -444,7 +449,7 @@ mod os {
 
     // the app builds its tree on demand: right away for a window in view, after some
     // seconds for one on another desktop
-    fn first_pages(pids: &[i32]) -> Vec<Page> {
+    pub(crate) fn first_pages(pids: &[i32]) -> Vec<Page> {
         let mut out = pages(pids);
         for _ in 0..12 {
             if pids.iter().all(|pid| out.iter().any(|p| p.pid == *pid)) { break; }
@@ -454,7 +459,7 @@ mod os {
         out
     }
 
-    fn release_apps(pids: &[i32]) {
+    pub(crate) fn release_apps(pids: &[i32]) {
         for pid in pids {
             if let Some(a) = Element::app(*pid) { a.set_flag("AXManualAccessibility", false); }
         }
@@ -570,7 +575,7 @@ mod os {
         keeps_display_on(&String::from_utf8_lossy(&out))
     }
 
-    fn processes() -> String {
+    pub(crate) fn processes() -> String {
         let out = Command::new("/bin/ps").args(["-axww", "-o", "pid=,ppid=,command="]).output().map(|o| o.stdout).unwrap_or_default();
         String::from_utf8_lossy(&out).into_owned()
     }
@@ -819,7 +824,7 @@ mod os {
         crate::identity::write_json_atomic(&versions_path(), &Value::Object(seen))
     }
 
-    fn permission_hint() {
+    pub(crate) fn permission_hint() {
         eprintln!("error: macOS has not given this terminal accessibility permission");
         eprintln!("       turn it on in System Settings > Privacy & Security > Accessibility, then run it again");
         std::process::exit(1);
