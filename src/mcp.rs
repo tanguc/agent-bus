@@ -32,7 +32,7 @@ pub(crate) const WAKE_PROTOCOL: &str = "Hooks wake this session on new mail: arm
 ";
 
 const PROTOCOL_TAIL: &str = "On a BUS: or POOL: ping, call poll and act on the messages. If poll returns role_changed, follow its next list; refusals carry why, next and read.
-Desktop chats: connect_chat, owner_answer.
+Desktop chats: connect_chat, owner_answer, share_folder (images).
 Never call pool_role unless the user asks.
 send takes `to` and `body` (not `message`). A message ending in a reply line gives a ticket address: answer there, once.
 Agents join at any time: re-check peers(team:\"*\") before deciding one is absent.

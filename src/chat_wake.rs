@@ -55,6 +55,12 @@ const LABELS: &[(&str, &str, &[&str])] = &[
     ("Escreva as instruções para o Claude", "Interromper resposta", &["Enviar mensagem"]),
 ];
 
+// "Add folder" in the menu next to the message box, in the same languages
+const ADD_FOLDER: &[&str] = &[
+    "Add folder", "Ordner hinzufügen", "Agregar carpeta", "Añadir carpeta", "Ajouter un dossier", "फ़ोल्डर जोड़ें",
+    "Tambahkan folder", "Aggiungi cartella", "フォルダを追加", "폴더 추가", "Adicionar pasta",
+];
+
 fn is_box(l: &str) -> bool { LABELS.iter().any(|(b, _, _)| *b == l) }
 fn is_stop(l: &str) -> bool { LABELS.iter().any(|(_, s, _)| *s == l) }
 fn is_send(l: &str) -> bool { LABELS.iter().any(|(_, _, s)| s.contains(&l)) }
@@ -311,6 +317,9 @@ pub(crate) mod os {
     const STILL_HIDDEN: &str = "its window could not be brought up";
     const DID_NOT_OPEN: &str = "the chat did not open from the sidebar";
     const NOT_TAKEN: &str = "the app did not take the line";
+    const PANEL: &str = "open-panel";
+    const PATH_WINDOW: &str = "GoToWindow";
+    const LEFT_FRONT: &str = "another app came to the front while the folder was being chosen";
     const NO_PERMISSION: &str = "waiting for accessibility permission";
 
     pub(crate) fn nap(ms: u64) { std::thread::sleep(Duration::from_millis(ms)); }
@@ -581,9 +590,120 @@ pub(crate) mod os {
         }
     }
 
+    // adds a folder to a chat with the clicks the user would make: +, Add folder, the path,
+    // Open. only for a folder the user approved on this Mac (approve.rs). the window of macOS
+    // takes the path only from the keyboard, so the app has to be in front for some seconds
+    fn add_folder(shown: &[Page], chat: &str, folder: &str, resting: &dyn Fn(i32) -> bool) -> Result<(), &'static str> {
+        let before = Element::front_app();
+        // the user approved it just now and expects the window to change
+        let r = reach(shown, chat, true, resting).and_then(|p| {
+            let r = p.choose_folder(folder);
+            if r.is_err() { p.close_panel(); }
+            r
+        });
+        if let Some(b) = before { b.set_flag("AXFrontmost", true); }
+        r
+    }
+
+    fn until<T>(ms: u64, f: impl Fn() -> Option<T>) -> Option<T> {
+        (0..ms / 200).find_map(|_| { let r = f(); if r.is_none() { nap(200); } r })
+    }
+
+    impl Page {
+        fn panel(&self) -> Option<Element> {
+            self.page.child("AXWindow")?.children().into_iter().find(|e| e.text("AXRole") == "AXSheet")
+        }
+
+        fn focused_window(&self) -> String {
+            self.app.child("AXFocusedWindow").map(|w| w.text("AXIdentifier")).unwrap_or_default()
+        }
+
+        // a key goes out only while that window of this app would get it
+        fn key(&self, window: &str, key: u16, cmd_shift: bool) -> Result<(), &'static str> {
+            if !self.app.flag("AXFrontmost") || self.focused_window() != window { return Err(LEFT_FRONT); }
+            ax::press_in_front(key, cmd_shift);
+            Ok(())
+        }
+
+        // the first menu button after the message box, whatever it is called
+        fn plus(&self) -> Option<Element> {
+            let mut after = false;
+            all(&self.page, &|role, e| role == "AXPopUpButton" || (role == "AXTextArea" && is_box(e.text("AXDescription").trim())))
+                .into_iter().find(|e| {
+                    if e.text("AXRole") == "AXTextArea" { after = true; return false; }
+                    after
+                })
+        }
+
+        fn choose_folder(&self, folder: &str) -> Result<(), &'static str> {
+            self.show_folder(folder)?.perform("AXPress");
+            until(6000, || self.panel().is_none().then_some(())).ok_or("the folder window did not close")
+        }
+
+        // everything up to the last click: the window shows the folder, this is its Open button
+        fn show_folder(&self, folder: &str) -> Result<Element, &'static str> {
+            if self.panel().is_some() { return Err("a window is open in that chat already"); }
+            if let Some(w) = self.page.child("AXWindow") { w.perform("AXRaise"); }
+            self.app.set_flag("AXFrontmost", true);
+            until(3000, || self.app.flag("AXFrontmost").then_some(())).ok_or(STILL_HIDDEN)?;
+            let plus = self.plus().ok_or("the + button next to the message box was not found")?;
+            plus.perform("AXPress");
+            let item = until(3000, || all(&self.page, &|role, e| role == "AXMenuItem" && ADD_FOLDER.contains(&e.text("AXTitle").trim())).into_iter().next());
+            let Some(item) = item else {
+                plus.perform("AXPress");
+                return Err("the menu of that chat has no \"Add folder\"");
+            };
+            item.perform("AXPress");
+            until(6000, || (self.focused_window() == PANEL).then_some(())).ok_or("the window to choose a folder did not open")?;
+            nap(500);
+            self.key(PANEL, ax::KEY_G, true)?;
+            let field = until(3000, || self.app.child("AXFocusedUIElement").filter(|e| e.text("AXIdentifier") == "PathTextField"))
+                .ok_or("the folder window did not take the path")?;
+            field.set_text("AXValue", folder);
+            nap(700);
+            if field.text("AXValue") != folder { return Err("the folder window did not take the path"); }
+            self.key(PATH_WINDOW, ax::KEY_RETURN, false)?;
+            // Open takes the folder the window shows, or a row somebody clicked in it
+            let name = folder.rsplit('/').next().unwrap_or("");
+            until(4000, || {
+                if self.focused_window() != PANEL { return None; }
+                let panel = self.panel()?;
+                let at = all(&panel, &|role, e| role == "AXPopUpButton" && e.text("AXIdentifier") == "where popup").into_iter().next()?;
+                let rows = all(&panel, &|role, e| role == "AXRow" && e.flag("AXSelected") && !e.child("AXParent").map(|p| p.text("AXDescription") == "sidebar").unwrap_or(false));
+                if at.text("AXValue") != name || !rows.is_empty() { return None; }
+                all(&panel, &|role, e| role == "AXButton" && e.text("AXIdentifier") == "OKButton" && e.flag("AXEnabled")).into_iter().next()
+            }).ok_or("the folder window did not show that folder")
+        }
+
+        fn close_panel(&self) {
+            for _ in 0..3 {
+                let Some(p) = self.panel() else { return };
+                let _ = self.key(PATH_WINDOW, ax::KEY_ESCAPE, false);
+                nap(500);
+                if let Some(b) = all(&p, &|role, e| role == "AXButton" && e.text("AXIdentifier") == "CancelButton").into_iter().next() { b.perform("AXPress"); }
+                nap(700);
+            }
+        }
+    }
+
     #[cfg(test)]
     mod page_tests {
         use super::*;
+
+        // a Claude app with a chat open. nothing is added, the window is cancelled:
+        // AX_PID=<pid> FOLDER=<path> cargo test -- --ignored the_folder_window
+        #[test]
+        #[ignore]
+        fn the_folder_window_shows_the_folder() {
+            let pid: i32 = std::env::var("AX_PID").unwrap().parse().unwrap();
+            let before = Element::front_app();
+            let p = first_pages(&[pid]).into_iter().find(|p| !p.id.is_empty()).unwrap();
+            let r = p.show_folder(&std::env::var("FOLDER").unwrap()).map(|b| b.text("AXTitle"));
+            p.close_panel();
+            if let Some(b) = before { b.set_flag("AXFrontmost", true); }
+            assert!(p.panel().is_none());
+            assert!(r.is_ok(), "{:?}", r);
+        }
 
         // needs a browser window with the page and the accessibility permission:
         // AX_PID=<pid> cargo test -- --ignored an_open_question
@@ -781,6 +901,13 @@ pub(crate) mod os {
                 if !list.is_empty() {
                     check_versions(&list);
                 }
+            }
+            if let Some((id, mailbox, folder)) = crate::approve::next_folder(&conn) {
+                let resting = |pid: i32| woke_at.get(&pid).map(|t| now_ms() - t > REST_MS).unwrap_or(true);
+                let r = links().get(&mailbox).ok_or("that chat is not linked").and_then(|chat| add_folder(&first_pages(&apps()), chat, &folder, &resting));
+                say(&format!("folder for {}: {}", mailbox, r.err().unwrap_or("added")));
+                crate::approve::folder_done(&conn, id, r.err());
+                continue;
             }
             let mut todo = vec![];
             for (mailbox, chat) in links() {
@@ -1044,6 +1171,11 @@ mod tests {
         assert!(c.should_notify(5, 1_000 + NOTIFY_AFTER_MS));
         assert!(!c.should_notify(5, 900_000));
         assert!(c.should_notify(6, 900_000));
+    }
+
+    #[test]
+    fn each_language_has_its_folder_label() {
+        assert_eq!(ADD_FOLDER.len(), LABELS.len());
     }
 
     #[test]

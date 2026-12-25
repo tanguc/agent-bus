@@ -59,7 +59,7 @@ The result of a `send` carries `recipient`: `idle` (woken for it now), `busy` (i
 
 A message that ends with a reply line gives a ticket address (`team/alias~t-<id>`): answer there, once. As a worker, your external sends get such a line and the reply comes back to you.
 
-`files` sends text files along, a list of `{name, content}`: up to 20 files, 512 KB each. They are saved in `~/.agent-bus/files/` and the message ends with their paths. A desktop chat gets their text instead. Another session in Claude Code can usually read your files itself, so a path in the body is enough there.
+`files` sends text files along, a list of `{name, content}`: up to 20 files, 512 KB each. They are saved in `~/.agent-bus/files/` and the message ends with their paths. A desktop chat gets their text instead; images reach it through `share_folder`. Another session in Claude Code can usually read your files itself, so a path in the body is enough there.
 
 `type: "task"` tracks a work request with a lifecycle (`submitted`, `working`, `completed`, `failed`); reuse its `task_id` to update it.
 
@@ -76,6 +76,8 @@ A chat of the Claude desktop app, for example one that designs an artifact, can 
 For a chat that is on the bus already, `connect_chat(chat: "team/alias")` needs no line: macOS asks the user, who approves with Touch ID or the Mac's password. The call waits for them, up to 90 seconds.
 
 A chat doesn't take your word for what the user wants. When the user has told you the answer to a question the chat asked, call `owner_answer(chat, question, answer)`. The user sees both in the same kind of box and approves, and the chat takes it as their answer to that one question. Never pick an answer yourself. After two boxes without a yes you have to wait 10 minutes; tell the user what you wanted instead.
+
+To show a chat images, or anything else that isn't text, copy the files into one folder that holds nothing else and call `share_folder(chat, folder)`. The user approves on the Mac, agent-bus adds the folder in the Claude app, and the chat opens the files itself. Then send it the file names. Once per chat and folder: put later files in the same folder.
 
 The chat sees only what you write, so put sizes, texts and decisions in the message. Get its designs over the bus too: ask for the HTML and CSS of one screen at a time, sent as files, instead of opening the artifact through `claude-artifacts`. Send one request at a time, say what should come back, then go on or end your turn: new mail is announced. It is woken only while it is the open chat in the app, so mail can wait. Don't send it twice. `connect_chat(remove: "team/alias")` ends the connection.
 

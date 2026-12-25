@@ -1,6 +1,6 @@
 {
   "name": "agent-bus",
-  "version": "0.2.53",
+  "version": "0.2.54",
   "description": "Let your Claude Code sessions send each other messages and wake up when one arrives",
   "author": {
     "name": "tanguc",

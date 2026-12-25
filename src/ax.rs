@@ -21,6 +21,8 @@ extern "C" {
     fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> u8;
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
     fn CGEventPostToPid(pid: i32, event: Ref);
+    fn CGEventPost(tap: u32, event: Ref);
+    fn CGEventSetFlags(event: Ref, flags: u64);
     fn CGEventSourceSecondsSinceLastEventType(source: i32, kind: u32) -> f64;
 }
 
@@ -215,6 +217,26 @@ pub(crate) fn press_return(pid: i32) {
     for down in [true, false] {
         if let Some(e) = Cf::own(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), 36, down) }) {
             unsafe { CGEventPostToPid(pid, e.0) };
+        }
+        std::thread::sleep(std::time::Duration::from_millis(40));
+    }
+}
+
+pub(crate) const KEY_G: u16 = 5;
+pub(crate) const KEY_RETURN: u16 = 36;
+pub(crate) const KEY_ESCAPE: u16 = 53;
+
+// a key press as if it came from the keyboard, so it goes to whatever is in front: the
+// caller checks that first. the folder window of macOS takes no keys sent to the app
+pub(crate) fn press_in_front(key: u16, cmd_shift: bool) {
+    const COMMAND: u64 = 1 << 20;
+    const SHIFT: u64 = 1 << 17;
+    for down in [true, false] {
+        if let Some(e) = Cf::own(unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), key, down) }) {
+            unsafe {
+                CGEventSetFlags(e.0, if cmd_shift { COMMAND | SHIFT } else { 0 });
+                CGEventPost(0, e.0);
+            }
         }
         std::thread::sleep(std::time::Duration::from_millis(40));
     }

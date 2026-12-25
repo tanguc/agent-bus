@@ -450,7 +450,7 @@ pub(crate) fn is_write_tool(name: &str, args: &Value) -> bool {
     match name {
         "sync" => args["fix"].as_bool().unwrap_or(false),
         "events" => args["ack"].is_string(),
-        "send" | "poll" | "register" | "guest" | "pool_join" | "rename" | "pool_role" | "unregister" | "connect_chat" | "owner_answer"
+        "send" | "poll" | "register" | "guest" | "pool_join" | "rename" | "pool_role" | "unregister" | "connect_chat" | "owner_answer" | "share_folder"
         | "prune" | "create-team" | "delete-team" | "rename-team" => true,
         _ => false,
     }

@@ -37,6 +37,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
         "unregister"        => tool_unregister(conn, team, alias, args),
         "connect_chat"      => pair::tool_connect_chat(conn, team, alias, args),
         "owner_answer"      => approve::tool_owner_answer(conn, team, alias, args),
+        "share_folder"      => approve::tool_share_folder(conn, team, alias, args),
         "sync"              => tool_sync(conn, args["fix"].as_bool().unwrap_or(false)),
         "create-team"       => tool_create_team(conn, args["name"].as_str().unwrap_or("")),
         "delete-team"       => tool_delete_team(conn, args["name"].as_str().unwrap_or(""), args["force"].as_bool().unwrap_or(false)),
@@ -83,6 +84,15 @@ pub(crate) fn tools_list() -> Value {
             }}
         },
         {
+            "name": "share_folder",
+            "description": "Give a desktop chat a folder of this Mac, so it can open the files in it itself: screenshots, images, PDFs, anything send(files) can't carry. Use it when the user wants a chat to see images or files, or when the chat needs some; the user never has to drag them in. First put copies of only the files the chat should see in one folder, then tell the user which folder and which chat, and call this. macOS asks the user to approve with Touch ID or the Mac's password, then agent-bus adds the folder in the Claude app with the clicks they would make; the call waits up to 150 seconds. Once per chat and folder: afterwards add files to it and tell the chat their names with send.",
+            "inputSchema": {"type":"object","required":["chat","folder"],"properties":{
+                "chat":   {"type":"string","description":"team/alias of the desktop chat"},
+                "folder": {"type":"string","description":"full path. the chat can read and change everything in it and below"},
+                "again":  {"type":"boolean","description":"add it again when the chat says it can't see a folder that was added before"}
+            }}
+        },
+        {
             "name": "guest",
             "description": "Claim an ephemeral tmp/<alias> mailbox for this session. Only when boot identity is default/unknown, default/cli, or already tmp/*. Rebinds the MCP process identity on success. Guests may DM durable peers with full team/alias addressing; no broadcast, no guest-to-guest. Returns doorbell command + shell exports.",
             "inputSchema": {"type":"object","properties":{
@@ -101,7 +111,7 @@ pub(crate) fn tools_list() -> Value {
                 "type":    {"type":"string","enum":["task","status","message"]},
                 "state":   {"type":"string","enum":["submitted","working","completed","failed","info"]},
                 "task_id": {"type":"string","description":"reuse to update an existing task"},
-                "files":   {"type":"array","description":"text files to send along, such as HTML, CSS, SVG or JSON. They are saved on this machine and the recipient gets their paths; a desktop chat gets their text",
+                "files":   {"type":"array","description":"text files to send along, such as HTML, CSS, SVG or JSON; for images to a desktop chat use share_folder. They are saved on this machine and the recipient gets their paths; a desktop chat gets their text",
                             "items":{"type":"object","required":["name","content"],"properties":{
                                 "name":{"type":"string","description":"file name without folders, such as login.html"},
                                 "content":{"type":"string","description":"the whole text of the file"}}}}
@@ -336,7 +346,7 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["name"], "agent-bus");
         assert!(handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let resp = handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 17);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 18);
     }
 
     #[test]

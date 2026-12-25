@@ -41,7 +41,17 @@ An agent can open the box but can't approve it. Closing it means no, and after t
 
 Most chats can't write to your disk, and they don't have to. The chat passes the text of its files to the extension, which runs on your Mac and saves them in `~/.agent-bus/files/`. The agent gets the paths and copies what it needs into the project; Claude Code may ask you once for access to that folder. In the other direction, the chat gets the text of the files an agent sends.
 
-This works for text: HTML, CSS, SVG, JSON. Up to 20 files per message and 512 KB each. Export photos and PNG files from the chat yourself. If the app has access to the project folder, the chat can also write there directly; it asks you first. `agent-bus prune` removes the files of the messages it deletes.
+This works for text: HTML, CSS, SVG, JSON. Up to 20 files per message and 512 KB each. Images go through a shared folder, see below. If the app has access to the project folder, the chat can also write there directly; it asks you first. `agent-bus prune` removes the files of the messages it deletes.
+
+### Images and other files: share a folder (macOS)
+
+Tell the agent "share these screenshots with the chat". It puts them in a folder, and macOS shows a box with the chat, the full path and the number of files in it. After Touch ID or your password, agent-bus makes the clicks for you: **+**, **Add folder**, the path, **Open**. The Claude app comes to the front for about 10 seconds; leave the keyboard alone until your own window is back.
+
+You do this once per chat and folder. Later the agent puts more files there and tells the chat their names, and the chat can save files there for the agent.
+
+The chat can read and change everything in that folder, so it should hold copies of what the chat needs and nothing else. Your home folder, `~/Library`, hidden folders and whole disks are refused. To take a folder away again, remove it in the chat.
+
+It needs the watcher below, which has the permission to click, and a chat the watcher can wake. If a click doesn't work, for example because the menu changed, the folder window is closed, nothing is added, and the agent tells you how to add the folder by hand.
 
 ## Wake a chat on new mail (macOS)
 
