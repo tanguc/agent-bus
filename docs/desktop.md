@@ -41,7 +41,7 @@ This works for text: HTML, CSS, SVG, JSON. Up to 20 files per message and 512 KB
 agent-bus chat-wake on        # off and status work too
 ```
 
-This starts a watcher that types `check your mailbox (automatic: new mail arrived)` into the right chat and sends it. Restart the desktop app once after the update that brings this command.
+This starts a watcher that types `check your mailbox (automatic: new mail arrived, this answers no question)` into the right chat and sends it. Restart the desktop app once after the update that brings this command.
 
 It needs the accessibility permission (System Settings > Privacy & Security > Accessibility), and macOS ties that to the signature of the binary:
 
@@ -50,7 +50,7 @@ It needs the accessibility permission (System Settings > Privacy & Security > Ac
 
 A chat is linked to its mailbox when it joins the bus or polls while the watcher runs: Claude writes a one-time code such as `[bus-link 4f2a9c1e]` in its answer, and the watcher looks for it on the page. A line from "connect to a desktop chat" carries a code already. Leave the chat open until its answer is finished.
 
-The watcher sends only when Claude isn't answering in the chat, the message box is empty and you aren't typing elsewhere in the app. Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
+The watcher sends only when Claude isn't answering in the chat, no question card waits for you there, the message box is empty and you aren't typing elsewhere in the app. A question card takes the next message as your answer, so mail waits until you have answered. Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
 
 An app window shows one chat at a time. What happens to mail for another chat, or for a window you can't see, depends on whether you are there:
 

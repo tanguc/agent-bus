@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use crate::db::{bus_home, now_ms, short_id};
 
 // never the content of a message: whoever can write to the bus would speak as the user
-const LINE: &str = "check your mailbox (automatic: new mail arrived)";
+const LINE: &str = "check your mailbox (automatic: new mail arrived, this answers no question)";
 const CODE_TTL_MS: i64 = 30 * 60_000;
 const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -303,6 +303,7 @@ pub(crate) mod os {
     const NO_LINK: &str = "that chat is not in the sidebar of an open Claude app: open the app, or pin the chat";
     const BUSY: &str = "claude is busy in that chat";
     const DRAFT: &str = "there is a draft in the message box";
+    const ASKING: &str = "Claude asked you a question there. answer it, the mail comes after that";
     const BUSY_OTHER: &str = "claude is busy in the chat that is open";
     const STILL_HIDDEN: &str = "its window could not be brought up";
     const DID_NOT_OPEN: &str = "the chat did not open from the sidebar";
@@ -493,6 +494,21 @@ pub(crate) mod os {
             !all(&self.page, &|role, e| ["AXTextArea", "AXTextField"].contains(&role) && !e.text("AXValue").trim().is_empty()).is_empty()
         }
 
+        // a card with a question for the user takes whatever is sent in the chat as the
+        // answer. the classes are the same in every language. one that was answered stays on
+        // the page for a while, with nothing left to choose or to fill in
+        fn asking(&self) -> bool {
+            let has = |e: &Element, class: &str| e.classes().iter().any(|c| c == class);
+            all(&self.page, &|role, e| role == "AXGroup" && has(e, "cds-question")).iter().any(|card| {
+                let lists = all(card, &|_, e| has(e, "cds-question-list"));
+                lists.iter().any(|l| !all(l, &|role, e| {
+                    ["AXRadioButton", "AXCheckBox", "AXButton"].contains(&role) && e.flag("AXEnabled")
+                }).is_empty()) || !all(card, &|role, e| {
+                    role == "AXTextArea" && has(e, "cds-question-field") && e.can_set("AXValue")
+                }).is_empty()
+            })
+        }
+
         fn usable(&self) -> bool { self.page.in_view() || stays_live(self.pid) }
 
         // in front of everything, also from another desktop or the Dock
@@ -517,6 +533,7 @@ pub(crate) mod os {
         fn wake_unseen(&self, line: &str, waited: i64) -> Result<(), &'static str> {
             // typed into from another desktop, or about to be looked at
             if self.app.flag("AXFrontmost") { return Err(OUT_OF_VIEW); }
+            if self.asking() { return Err(ASKING); }
             if self.button(is_stop) && waited < OLD_ANSWER_MS { return Err(BUSY); }
             let input = self.input()?;
             let value = input.text("AXValue");
@@ -531,6 +548,7 @@ pub(crate) mod os {
 
         fn wake(&self, line: &str, waited: i64) -> Result<(), &'static str> {
             if !self.usable() { return self.wake_unseen(line, waited); }
+            if self.asking() { return Err(ASKING); }
             if self.button(is_stop) { return Err(BUSY); }
             let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
@@ -547,7 +565,7 @@ pub(crate) mod os {
             input.set_flag("AXFocused", true);
             nap(300);
             // Return goes out only while the box holds exactly our line
-            if value() == line && input.flag("AXFocused") && self.button(is_send) && !self.button(is_stop) {
+            if value() == line && input.flag("AXFocused") && self.button(is_send) && !self.button(is_stop) && !self.asking() {
                 ax::press_return(self.pid);
                 for _ in 0..12 {
                     nap(250);
@@ -557,6 +575,27 @@ pub(crate) mod os {
             // it may be in the box without showing, so take it out in that case too
             if value().is_empty() || value() == line { input.set_text("AXValue", ""); }
             Err(NOT_TAKEN)
+        }
+    }
+
+    #[cfg(test)]
+    mod page_tests {
+        use super::*;
+
+        // needs a browser window with the page and the accessibility permission:
+        // AX_PID=<pid> cargo test -- --ignored an_open_question
+        #[test]
+        #[ignore]
+        fn an_open_question_is_seen_on_a_real_page() {
+            let pid: i32 = std::env::var("AX_PID").unwrap().parse().unwrap();
+            let app = Element::app(pid).unwrap();
+            let web = all(&app, &|role, _| role == "AXWebArea").remove(0);
+            let on = |id: &str| {
+                let page = all(&web, &|_, e| e.text("AXDOMIdentifier") == id).remove(0);
+                Page { pid, app: Element::app(pid).unwrap(), page, id: String::new() }.asking()
+            };
+            let seen: Vec<(&str, bool)> = ["choices", "checks", "text", "answered", "none"].iter().map(|id| (*id, on(id))).collect();
+            assert_eq!(seen, [("choices", true), ("checks", true), ("text", true), ("answered", false), ("none", false)]);
         }
     }
 

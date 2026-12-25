@@ -12,6 +12,7 @@ extern "C" {
     fn AXUIElementCreateApplication(pid: i32) -> Ref;
     fn AXUIElementCopyAttributeValue(e: Ref, name: Ref, out: *mut Ref) -> i32;
     fn AXUIElementSetAttributeValue(e: Ref, name: Ref, value: Ref) -> i32;
+    fn AXUIElementIsAttributeSettable(e: Ref, name: Ref, out: *mut u8) -> i32;
     fn AXUIElementSetMessagingTimeout(e: Ref, secs: f32) -> i32;
     fn AXUIElementPerformAction(e: Ref, name: Ref) -> i32;
     fn AXUIElementCreateSystemWide() -> Ref;
@@ -129,6 +130,23 @@ impl Element {
             Some(v) if v.is(CFURLGetTypeID) => unsafe { rust_string(CFURLGetString(v.0)) },
             _ => String::new(),
         }
+    }
+
+    // the css classes of a web element
+    pub(crate) fn classes(&self) -> Vec<String> {
+        let Some(list) = self.get("AXDOMClassList").filter(|v| v.is(CFArrayGetTypeID)) else { return vec![] };
+        unsafe {
+            (0..CFArrayGetCount(list.0)).filter_map(|i| {
+                let v = CFArrayGetValueAtIndex(list.0, i);
+                (!v.is_null() && CFGetTypeID(v) == CFStringGetTypeID()).then(|| rust_string(v))
+            }).collect()
+        }
+    }
+
+    pub(crate) fn can_set(&self, name: &str) -> bool {
+        let Some(key) = cfstr(name) else { return false };
+        let mut yes = 0u8;
+        unsafe { AXUIElementIsAttributeSettable(self.0 .0, key.0, &mut yes) == 0 && yes != 0 }
     }
 
     pub(crate) fn flag(&self, name: &str) -> bool {
