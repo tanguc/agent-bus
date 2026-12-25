@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use rusqlite::Connection;
-use crate::{desktop, files, hygiene, log, mcp, pair, plugin, pool, release, wake};
+use crate::{desktop, files, hygiene, log, mcp, pair, plugin, pool, release, tab, wake};
 use crate::identity::{alias_env, team_env, tool_create_team, tool_delete_team, tool_guest, tool_peers, tool_register, tool_rename_team, tool_unregister};
 use crate::mailbox::{tool_peek, tool_prune, tool_sync, tool_tasks};
 use crate::db::{db_path, open_db};
@@ -25,6 +25,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
                                },
         "poll"              => pool::poll(conn, team, alias),
         "pool_join"         => pool::tool_pool_join(conn, team, alias, args),
+        "rename"            => pool::tool_rename(conn, team, alias, args),
         "pool"              => pool::tool_pool(conn, team, alias),
         "pool_role"         => pool::tool_pool_role(conn, team, alias, args),
         "help"              => Ok(pool::tool_help(args)),
@@ -153,6 +154,13 @@ pub(crate) fn tools_list() -> Value {
             }}
         },
         {
+            "name": "rename",
+            "description": "Name this session: its terminal tab and its address for the other sessions of this repo (pool:<name>). Use it when the user asks to rename or name the tab or the session, or once by yourself when several sessions work in this repo and yours has only a short id (s-...). Pick what the session works on, such as server or backoffice. An empty name goes back to the default.",
+            "inputSchema": {"type":"object","required":["name"],"properties":{
+                "name": {"type":"string","description":"one or two short words"}
+            }}
+        },
+        {
             "name": "pool",
             "description": "Show this repo's pool: members, their roles, who is master and since when. Read-only.",
             "inputSchema": {"type":"object","properties":{}}
@@ -243,6 +251,7 @@ pub(crate) fn handle(conn: &Connection, team: &mut String, alias: &mut String, r
                     eprintln!("[agent-bus] identity rebind -> {}/{}", team, alias);
                 }
             }
+            tab::update(conn, team, alias);
             let is_err = !out["ok"].as_bool().unwrap_or(true);
             Some(json!({"jsonrpc":"2.0","id":id,"result":{
                 "content": [{"type":"text","text":out.to_string()}],
@@ -271,6 +280,7 @@ pub(crate) fn serve() {
     eprintln!("[agent-bus] serve {}/{} db={}", team, alias, db_path().display());
     let me = release::ProcInfo::current("serve", &format!("{}/{}", team, alias));
     release::serve_heartbeat(me.clone());
+    tab::update(&conn, &team, &alias);
     let mut out = io::stdout();
     let mut input = BufReader::new(io::stdin());
     let mut update = desktop::active().then(|| release::SelfUpdate::new(&me));
@@ -297,6 +307,7 @@ pub(crate) fn serve() {
             let _ = out.flush();
         }
     }
+    tab::clear();
     release::remove_proc(&conn, me.pid);
 }
 
@@ -314,7 +325,7 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["name"], "agent-bus");
         assert!(handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let resp = handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 15);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 16);
     }
 
     #[test]

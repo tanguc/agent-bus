@@ -31,6 +31,15 @@ The session id comes from `CLAUDE_CODE_SESSION_ID`, which Claude Code sets for e
 
 A session that has not been seen for 7 days leaves the pool on its own. The master never expires this way.
 
+## terminal tabs
+
+Several tabs in one repo look the same. agent-bus tells the terminal which session runs in a tab: `acme/api`, or `acme/api · server` for a session with a name. Say "rename this tab to server" and the session calls `rename`: the tab and its address in the pool (`pool:server`) change together. Agents can also name themselves when several sessions work in one repo.
+
+This works in iTerm2 and WezTerm, which can keep a value per tab. It doesn't touch the title that Claude Code sets, so you choose where the name shows. The value is the user variable `agentBus`, and it is removed when the session ends.
+
+- **iTerm2:** double-click the tab (Edit Tab Title) and enter `\(currentSession.user.agentBus?)`, or put that in the tab title of the profile. A badge works too: `\(user.agentBus?)` in Settings > Profiles > General.
+- **WezTerm:** read `pane:get_user_vars().agentBus` in a `format-tab-title` handler.
+
 ## members
 
 `pool` (or `agent-bus pool`) lists the sessions in the pool, their role, who is master and since when.

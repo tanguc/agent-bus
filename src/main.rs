@@ -50,6 +50,7 @@ mod mcp_server;
 mod pool;
 mod release;
 mod stats;
+mod tab;
 mod wake;
 mod watch;
 #[cfg(test)]

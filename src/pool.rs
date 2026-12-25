@@ -889,6 +889,37 @@ fn became_master(conn: &Connection, team: &str, alias: &str, sid: &str, epoch: i
     })
 }
 
+// a name somebody chose for this session, with rename, pool_join or Claude Code's /rename
+fn chosen(m: &Member) -> bool { m.pinned || m.name != format!("s-{}", short(&m.sid, 8)) }
+
+// what the terminal tab says about this session. empty when it has no address of its own
+pub(crate) fn label(conn: &Connection, team: &str, alias: &str) -> String {
+    if !durable(team, alias) { return String::new(); }
+    let me = session_id().and_then(|s| member(conn, &pool_key(team, alias), &s)).filter(chosen);
+    match me {
+        Some(m) => format!("{} · {}", repo_id(team, alias), m.name),
+        None => repo_id(team, alias),
+    }
+}
+
+// pool_join under another name, for the user: the tab and the address change together
+pub(crate) fn tool_rename(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
+    let raw = args["name"].as_str().unwrap_or("").trim();
+    if !raw.is_empty() && normalize_name(raw).is_empty() {
+        return Ok(fail("bad_name", format!("`{}` has no letter or digit to make a name of", raw), vec!["rename(name) with a short word such as api".into()], "join"));
+    }
+    if raw.is_empty() {
+        if let Some(sid) = session_id() {
+            conn.execute("UPDATE pool_members SET pinned=0 WHERE pool=?1 AND session_id=?2", params![pool_key(team, alias), sid])?;
+        }
+    }
+    let out = tool_pool_join(conn, team, alias, args)?;
+    if !out["ok"].as_bool().unwrap_or(false) { return Ok(out); }
+    Ok(json!({"ok": true, "name": out["name"], "tab": label(conn, team, alias),
+        "address": format!("pool:{}", out["name"].as_str().unwrap_or("")),
+        "note": "the other sessions of this repo reach you at address. the tab shows it in iTerm2 and WezTerm, if the user's tab title uses it (agent-bus help pools#terminal-tabs)"}))
+}
+
 pub(crate) fn tool_pool_role(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
     let Some(sid) = session_id() else { return Ok(no_session()) };
     if !durable(team, alias) {
@@ -1359,6 +1390,24 @@ mod tests {
 
     fn bodies(v: &Value) -> Vec<String> {
         v["messages"].as_array().unwrap().iter().map(|m| m["body"].as_str().unwrap().to_string()).collect()
+    }
+
+    #[test]
+    fn rename_changes_the_tab_and_the_address_together() {
+        let c = db();
+        as_sid(Some("cccc3333-x"));
+        assert_eq!(label(&c, "repo", "app"), "repo/app");
+        tool_pool_join(&c, "repo", "app", &json!({})).unwrap();
+        assert_eq!(label(&c, "repo", "app"), "repo/app");
+        let r = tool_rename(&c, "repo", "app", &json!({"name":"Back office"})).unwrap();
+        assert_eq!((&r["name"], &r["address"], &r["tab"]), (&json!("back-office"), &json!("pool:back-office"), &json!("repo/app · back-office")));
+        // a later join keeps it
+        assert_eq!(tool_pool_join(&c, "repo", "app", &json!({})).unwrap()["name"], "back-office");
+        assert_eq!(tool_rename(&c, "repo", "app", &json!({"name":"\u{1b}]0;x\u{7}"})).unwrap()["name"], "0-x");
+        assert_eq!(tool_rename(&c, "repo", "app", &json!({"name":"---"})).unwrap()["error"], "bad_name");
+        assert_eq!(tool_rename(&c, "repo", "app", &json!({"name":""})).unwrap()["tab"], "repo/app");
+        assert_eq!(label(&c, "tmp", "x"), "");
+        as_sid(None);
     }
 
     #[test]

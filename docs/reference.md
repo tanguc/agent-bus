@@ -78,6 +78,7 @@ Every command accepts `--help`, and most print the raw JSON object with `--json`
 | `peers(team?, unread?)` | the roster: my team, a named team, or everyone (`team:"*"`) |
 | `prune(days?, guests?, all?)` | delete messages older than N days (default 30) and expired guests |
 | `unregister(team?, alias?)` | remove a peer, self by default |
+| `rename(name)` | name this session: its terminal tab and its `pool:<name>` address; an empty name goes back to the default |
 | `pool_join(name?)` | join this repo's pool; returns your name, role and the doorbells to arm |
 | `pool()` | pool members, roles, current master |
 | `pool_role(action, to?, note?)` | `take`, `give` or `release` the master role; only when the user asks |

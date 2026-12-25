@@ -20,7 +20,7 @@ Ignore doorbell, Monitor and pool advice in tool results; it is for Claude Code.
 
 // they act on a repo or a Claude Code session, and a guest claim is always refused
 // because the extension boots with a durable identity
-const HIDDEN: &[&str] = &["pool_join", "pool_role", "pool", "events", "guest", "connect_chat"];
+const HIDDEN: &[&str] = &["pool_join", "rename", "pool_role", "pool", "events", "guest", "connect_chat"];
 
 // the app may not show the model our instructions, so the descriptions repeat what matters
 const DESCRIPTIONS: &[(&str, &str)] = &[
