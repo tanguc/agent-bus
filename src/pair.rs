@@ -196,7 +196,7 @@ pub(crate) fn annotate_agent(conn: &Connection, team: &str, alias: &str, tool: &
         };
         out["desktop_chat"] = json!(AGENT_SEND);
         out["delivery"] = json!(chat_wake::problem(Some(chat)).unwrap_or_else(||
-            "the chat is woken when it is open in the Claude app and its window is in view. if no answer comes, ask the user to bring it up".into()));
+            "the chat is woken by itself. while the user is at the Mac with another chat open, it can wait until they leave. don't stop for the answer: go on with work that doesn't need it".into()));
     } else {
         let from = out["messages"].as_array().into_iter().flatten()
             .find_map(|m| chats.iter().find(|c| m["from"] == c.as_str())).cloned();

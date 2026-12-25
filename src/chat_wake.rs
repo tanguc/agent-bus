@@ -16,6 +16,12 @@ const CODE_TTL_MS: i64 = 30 * 60_000;
 const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
 const PER_HOUR: usize = 10;
+// nobody at the Mac: from then on the watcher may change what is on screen
+const AWAY_MS: i64 = 3 * 60_000;
+// a woken chat that didn't read its mail is asked again after these pauses. a usage limit
+// or a lost connection can last for hours
+const AGAIN_MIN: [i64; 5] = [10, 30, 60, 120, 240];
+const STUCK_AFTER: usize = 3;
 
 // app versions the whole cycle (find, type, Return, answer) was tested with by hand. add
 // one after the steps in docs/operations.md. this covers the app's side only: the page
@@ -162,6 +168,8 @@ pub(crate) fn offer(team: &str, alias: &str, again: bool) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 const HOLD_MS: i64 = 60_000;
+#[cfg(target_os = "macos")]
+const REST_MS: i64 = 30_000;
 
 #[derive(Default)]
 struct Chat {
@@ -170,8 +178,12 @@ struct Chat {
     notified: i64,
     since: i64,
     sent: Vec<i64>,
-    // no try before this time: the last one typed the line and could not see it go out
+    // when the chat was last woken, and how often for `woken`
+    at: i64,
+    tries: usize,
+    // no try before this time, and why the last one failed
     held: i64,
+    why: &'static str,
 }
 
 #[derive(Debug, PartialEq)]
@@ -179,9 +191,14 @@ enum Step { Nothing, Wait, Try }
 
 impl Chat {
     // `top` is the newest unread message, 0 when there is none. one wake per batch of
-    // mail: a chat that didn't poll isn't asked again until something new arrives
+    // mail, and a few more, further and further apart, while it stays unread
     fn step(&mut self, top: i64, now: i64) -> Step {
-        if top <= self.woken { self.since = 0; return Step::Nothing; }
+        if top == 0 || top < self.woken { self.since = 0; return Step::Nothing; }
+        if top == self.woken {
+            self.since = 0;
+            let again = AGAIN_MIN.get(self.tries.saturating_sub(1)).map(|m| now - self.at >= m * 60_000).unwrap_or(false);
+            return if again { Step::Try } else { Step::Nothing };
+        }
         if self.since == 0 { self.since = now; }
         self.sent.retain(|t| now - t < HOUR_MS);
         let recent = self.sent.last().map(|t| now - t < GAP_MS).unwrap_or(false);
@@ -189,8 +206,10 @@ impl Chat {
     }
 
     fn done(&mut self, top: i64, now: i64) {
+        self.tries = if top == self.woken { self.tries + 1 } else { 1 };
         self.woken = top;
         self.since = 0;
+        self.at = now;
         self.sent.push(now);
     }
 
@@ -201,6 +220,18 @@ impl Chat {
         true
     }
 }
+
+// from the list of `pmset -g assertions`
+#[cfg(any(target_os = "macos", test))]
+fn keeps_display_on(list: &str) -> bool {
+    list.lines().any(|l| l.trim_start().starts_with("pid ") && !l.contains("(caffeinate)")
+        && (l.contains("PreventUserIdleDisplaySleep") || l.contains("NoDisplaySleepAssertion")))
+}
+
+// whether the watcher may open another chat in a window. never under the eyes of somebody
+// who is at the Mac, and only on a page whose drafts and answers show (see LIVE_OPTION)
+#[cfg(any(target_os = "macos", test))]
+fn may_switch(away: bool, in_view: bool, live: bool) -> bool { away || (live && !in_view) }
 
 fn chat_id(url: &str) -> Option<&str> {
     let id = url.strip_prefix("https://claude.ai/chat/")?.split(['?', '#', '/']).next()?;
@@ -227,7 +258,13 @@ mod os {
     use std::time::Duration;
 
     const NO_BOX: &str = "the message box was not found";
-    const OUT_OF_VIEW: &str = "the window of that chat is not in view";
+    const OUT_OF_VIEW: &str = "its window is hidden, it will be brought up once the Mac has not been used for 3 minutes";
+    const NOT_OPEN: &str = "another chat is open, it will be opened once the Mac has not been used for 3 minutes";
+    const NO_LINK: &str = "that chat is not in the sidebar of an open Claude app: open the app, or pin the chat";
+    const BUSY: &str = "claude is busy in that chat";
+    const BUSY_OTHER: &str = "claude is busy in the chat that is open";
+    const STILL_HIDDEN: &str = "its window could not be brought up";
+    const DID_NOT_OPEN: &str = "the chat did not open from the sidebar";
     const NOT_TAKEN: &str = "the app did not take the line";
     const NO_PERMISSION: &str = "waiting for accessibility permission";
 
@@ -266,7 +303,7 @@ mod os {
 
     // looks at the open chats without typing. Some only when a chat page is on screen
     fn inspect(pages: &[Page], pid: i32) -> Option<&'static str> {
-        let p = pages.iter().find(|p| p.pid == pid)?;
+        let p = pages.iter().find(|p| p.pid == pid && !p.id.is_empty())?;
         if p.input().is_ok() { return Some(LOOKS_FINE); }
         // a page that is still loading has no box either
         nap(4000);
@@ -309,6 +346,7 @@ mod os {
         out
     }
 
+    // `id` is empty for a page that is no chat, such as the one to start a new chat
     struct Page { pid: i32, app: Element, page: Element, id: String }
 
     // Chromium stops updating a page nobody can see, and accessibility keeps showing how it
@@ -320,7 +358,7 @@ mod os {
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(LIVE_OPTION)).unwrap_or(false)
     }
 
-    // the chats on screen, one per app window. a page that isn't shown isn't in the tree
+    // the claude.ai pages on screen, one per app window. a page that isn't shown isn't in the tree
     fn pages(pids: &[i32]) -> Vec<Page> {
         let mut out = vec![];
         for pid in pids {
@@ -338,8 +376,9 @@ mod os {
             }
             for page in areas {
                 let url = page.text("AXURL");
-                if let (Some(id), Some(app)) = (chat_id(&url), Element::app(*pid)) {
-                    out.push(Page { pid: *pid, app, page, id: id.to_string() });
+                if !url.starts_with("https://claude.ai/") { continue; }
+                if let Some(app) = Element::app(*pid) {
+                    out.push(Page { pid: *pid, app, page, id: chat_id(&url).unwrap_or("").to_string() });
                 }
             }
         }
@@ -383,9 +422,39 @@ mod os {
             !all(&self.page, &|role, e| role == "AXStaticText" && e.text("AXValue").contains(needle)).is_empty()
         }
 
+        // the sidebar, not the frames of an artifact, which can hold thousands of elements
+        fn link_to(&self, chat: &str) -> Option<Element> {
+            let mut out = vec![];
+            find(&self.page, 0, false, &|role, e| role == "AXLink" && chat_id(&e.text("AXURL")) == Some(chat), &mut out);
+            out.into_iter().next()
+        }
+
+        fn has_draft(&self) -> bool {
+            let mut out = vec![];
+            find(&self.page, 0, false, &|role, e| ["AXTextArea", "AXTextField"].contains(&role) && !e.text("AXValue").trim().is_empty(), &mut out);
+            !out.is_empty()
+        }
+
+        fn usable(&self) -> bool { self.page.in_view() || stays_live(self.pid) }
+
+        // in front of everything, also from another desktop or the Dock
+        fn bring_up(&self) -> bool {
+            if let Some(w) = self.page.child("AXWindow") {
+                if w.flag("AXMinimized") { w.set_flag("AXMinimized", false); }
+                w.perform("AXRaise");
+            }
+            self.app.set_flag("AXFrontmost", true);
+            for _ in 0..10 {
+                nap(500);
+                // the page needs a moment to catch up with what happened while it was hidden
+                if self.page.in_view() { nap(1500); return true; }
+            }
+            false
+        }
+
         fn wake(&self, line: &str) -> Result<(), &'static str> {
-            if !self.page.in_view() && !stays_live(self.pid) { return Err(OUT_OF_VIEW); }
-            if self.button(is_stop) { return Err("claude is busy in that chat"); }
+            if !self.usable() { return Err(OUT_OF_VIEW); }
+            if self.button(is_stop) { return Err(BUSY); }
             let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
             // our own line may be left from a try that failed
@@ -412,6 +481,53 @@ mod os {
             if value().is_empty() || value() == line { input.set_text("AXValue", ""); }
             Err(NOT_TAKEN)
         }
+    }
+
+    fn away() -> bool {
+        let mut limit = AWAY_MS;
+        if cfg!(debug_assertions) {
+            if let Some(ms) = std::env::var("AGENT_BUS_CHAT_WAKE_AWAY_MS").ok().and_then(|v| v.parse().ok()) { limit = ms; }
+        }
+        ax::idle_ms() >= limit
+    }
+
+    // a film or a call keeps the display on without anybody touching the Mac. caffeinate
+    // does too, but nobody looks at that
+    fn screen_in_use() -> bool {
+        let out = Command::new("/usr/bin/pmset").args(["-g", "assertions"]).output().map(|o| o.stdout).unwrap_or_default();
+        keeps_display_on(&String::from_utf8_lossy(&out))
+    }
+
+    // the page of a chat, ready to type into: opens the chat from the sidebar and brings its
+    // window up where that disturbs nobody. `resting` says the app was not woken just now
+    fn reach(shown: &[Page], chat: &str, away: bool, resting: &dyn Fn(i32) -> bool) -> Result<Page, &'static str> {
+        let open = shown.iter().find(|p| p.id == chat);
+        let from = open.or_else(|| shown.iter().find(|p| p.link_to(chat).is_some())).ok_or(NO_LINK)?;
+        let pid = from.pid;
+        if open.is_none() && !may_switch(away, from.page.in_view(), stays_live(pid)) { return Err(NOT_OPEN); }
+        if open.is_none() && !resting(pid) { return Err(BUSY_OTHER); }
+        if !from.usable() {
+            if !away { return Err(OUT_OF_VIEW); }
+            if screen_in_use() { return Err("its window is hidden, and a film or a call has the screen"); }
+            if !from.bring_up() { return Err(STILL_HIDDEN); }
+        }
+        let now = |want: &dyn Fn(&Page) -> bool| pages(&[pid]).into_iter().find(|p| want(p));
+        if let Some(p) = now(&|p| p.id == chat) { return Ok(p); }
+        // look again: a hidden page showed an old state
+        let (p, link) = now(&|p| p.link_to(chat).is_some()).and_then(|p| p.link_to(chat).map(|l| (p, l))).ok_or(NO_LINK)?;
+        if p.button(is_stop) { return Err(BUSY_OTHER); }
+        if p.has_draft() { return Err("there is a draft in the chat that is open"); }
+        link.perform("AXPress");
+        for _ in 0..30 {
+            nap(500);
+            if let Some(p) = now(&|p| p.id == chat && p.input().is_ok()) {
+                // the end of the conversation loads after the message box
+                nap(1500);
+                say(&format!("opened chat {}", chat));
+                return Ok(p);
+            }
+        }
+        Err(DID_NOT_OPEN)
     }
 
     fn notify(title: &str, body: &str) {
@@ -471,7 +587,7 @@ mod os {
 
     fn link_shown_codes(pages: &[Page]) {
         for (mailbox, text) in codes().into_values() {
-            if let Some(p) = pages.iter().find(|p| p.shows(&text)) {
+            if let Some(p) = pages.iter().find(|p| !p.id.is_empty() && p.shows(&text)) {
                 let mut l = links();
                 l.insert(mailbox.clone(), p.id.clone());
                 if crate::identity::write_json_atomic(&links_path(), &json!(l)).is_ok() {
@@ -509,6 +625,8 @@ mod os {
         let mut app_versions: HashMap<i32, String> = HashMap::new();
         let mut next_check = 0;
         let mut next_open = 0;
+        // when each app was last woken: Claude needs a moment before it shows as busy
+        let mut woke_at: HashMap<i32, i64> = HashMap::new();
         say("watching");
         loop {
             // a new binary takes over in place, which keeps the permission of this process
@@ -556,24 +674,42 @@ mod os {
                 continue;
             }
             let now_open = apps();
-            let shown = if now_open.iter().any(|p| !opened.contains(p)) { first_pages(&now_open) } else { pages(&now_open) };
+            let mut shown = if now_open.iter().any(|p| !opened.contains(p)) { first_pages(&now_open) } else { pages(&now_open) };
             opened = now_open;
             if waiting { link_shown_codes(&shown); }
+            let mut moved = false;
             for (mailbox, chat, top, may_send) in todo {
                 let c = chats.get_mut(&mailbox).unwrap();
-                let page = shown.iter().find(|p| p.id == chat);
-                let r = if now < c.held { Err(NOT_TAKEN) }
+                // the pages move on while one chat after the other is opened
+                if moved { shown = pages(&opened); moved = false; }
+                let r = if now < c.held { Err(c.why) }
                     else if !may_send { Err("woken too often, waiting") }
-                    else if let Some(p) = page { p.wake(&line()) }
-                    else { Err("that chat is not open, or its window was never in view") };
-                if let Some(p) = page.filter(|_| r.is_ok()) {
-                    save_version(&version_of(p.pid, &mut app_versions), WORKS);
+                    else {
+                        let was = shown.iter().any(|p| p.id == chat);
+                        let resting = |pid: i32| woke_at.get(&pid).map(|t| now_ms() - t > REST_MS).unwrap_or(true);
+                        reach(&shown, &chat, away(), &resting).and_then(|p| {
+                            moved = !was;
+                            let r = p.wake(&line());
+                            let v = version_of(p.pid, &mut app_versions);
+                            if r.is_ok() { save_version(&v, WORKS); woke_at.insert(p.pid, now_ms()); }
+                            // the page may have changed since the last look
+                            if r == Err(NO_BOX) { next_check = 0; let _ = forget_check(&v); }
+                            r
+                        })
+                    };
+                // not again and again in front of the user, or in a page that doesn't react
+                if let Err(why) = r {
+                    if [NOT_TAKEN, STILL_HIDDEN, DID_NOT_OPEN].contains(&why) && now >= c.held { c.held = now_ms() + HOLD_MS; c.why = why; }
                 }
-                // the page may have changed since the last look
-                if r == Err(NO_BOX) { next_check = 0; let _ = forget_check(&version_of(page.unwrap().pid, &mut app_versions)); }
-                if r == Err(NOT_TAKEN) && now >= c.held { c.held = now_ms() + HOLD_MS; }
                 match r {
-                    Ok(()) => { c.done(top, now_ms()); last_reason.clear(); say(&format!("woke {}", mailbox)); }
+                    Ok(()) => {
+                        c.done(top, now_ms());
+                        last_reason.clear();
+                        say(&format!("woke {}{}", mailbox, if c.tries > 1 { format!(", try {}", c.tries) } else { String::new() }));
+                        if c.tries == STUCK_AFTER {
+                            notify(&format!("New mail for {}", mailbox), "Claude was asked several times and has not read it. Look at that chat: it may wait for you, or have reached a limit.");
+                        }
+                    }
                     Err(why) => {
                         let reason = format!("{}: {}", mailbox, why);
                         if reason != last_reason { say(&reason); last_reason = reason; }
@@ -655,7 +791,7 @@ mod os {
         let permission = on && state() == WATCHING;
         if as_json { println!("{}", json!({"running": on, "permission": permission, "at_login": at_login, "links": l, "versions": versions(), "tested": TESTED})); return; }
         println!("chat-wake {}", match (on, permission) {
-            (true, true) => "on: new mail wakes the linked chats while they are open on screen",
+            (true, true) => "on: new mail wakes the linked chats",
             (true, false) => "waits for permission: turn on agent-bus in System Settings > Privacy & Security > Accessibility",
             _ => "off: run 'agent-bus chat-wake on'",
         });
@@ -693,6 +829,38 @@ mod tests {
         assert_eq!(c.step(7, 500_000), Step::Nothing);
         assert_eq!(c.step(8, 2_000), Step::Wait);
         assert_eq!(c.step(8, 1_000 + GAP_MS), Step::Try);
+    }
+
+    #[test]
+    fn unread_mail_is_asked_for_again_less_and_less_often() {
+        let (mut c, mut now) = (Chat::default(), 1_000);
+        assert_eq!(c.step(7, now), Step::Try);
+        c.done(7, now);
+        for (i, m) in AGAIN_MIN.iter().enumerate() {
+            assert_eq!(c.step(7, now + m * 60_000 - 1), Step::Nothing);
+            now += m * 60_000;
+            assert_eq!(c.step(7, now), Step::Try);
+            c.done(7, now);
+            assert_eq!(c.tries, i + 2);
+        }
+        assert_eq!(c.step(7, now + 99 * HOUR_MS), Step::Nothing);
+        assert_eq!(c.step(0, now), Step::Nothing);
+        assert_eq!(c.step(8, now + GAP_MS), Step::Try);
+        c.done(8, now + GAP_MS);
+        assert_eq!(c.tries, 1);
+    }
+
+    #[test]
+    fn the_open_chat_changes_only_where_nobody_looks() {
+        assert!(may_switch(true, true, false) && may_switch(true, false, false) && may_switch(false, false, true));
+        assert!(!may_switch(false, true, true) && !may_switch(false, false, false));
+    }
+
+    #[test]
+    fn a_film_or_a_call_has_the_screen() {
+        let l = |who: &str, what: &str| format!("   PreventUserIdleDisplaySleep    1\n   pid 12({}): [0x1] 00:00:10 {} named: \"x\"", who, what);
+        assert!(keeps_display_on(&l("Brave Browser", "NoDisplaySleepAssertion")) && keeps_display_on(&l("zoom.us", "PreventUserIdleDisplaySleep")));
+        assert!(!keeps_display_on(&l("caffeinate", "PreventUserIdleDisplaySleep")) && !keeps_display_on(&l("powerd", "PreventUserIdleSystemSleep")));
     }
 
     #[test]

@@ -13,12 +13,14 @@ extern "C" {
     fn AXUIElementCopyAttributeValue(e: Ref, name: Ref, out: *mut Ref) -> i32;
     fn AXUIElementSetAttributeValue(e: Ref, name: Ref, value: Ref) -> i32;
     fn AXUIElementSetMessagingTimeout(e: Ref, secs: f32) -> i32;
+    fn AXUIElementPerformAction(e: Ref, name: Ref) -> i32;
     fn AXUIElementCreateSystemWide() -> Ref;
     fn AXUIElementCopyElementAtPosition(e: Ref, x: f32, y: f32, out: *mut Ref) -> i32;
     fn AXValueGetTypeID() -> usize;
     fn AXValueGetValue(v: Ref, kind: u32, out: *mut c_void) -> u8;
     fn CGEventCreateKeyboardEvent(source: Ref, key: u16, down: bool) -> Ref;
     fn CGEventPostToPid(pid: i32, event: Ref);
+    fn CGEventSourceSecondsSinceLastEventType(source: i32, kind: u32) -> f64;
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
@@ -83,6 +85,12 @@ pub(crate) fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() != 0 }
 }
 
+// time since the keyboard, mouse or trackpad was last used. hardware only (source 1), so
+// events programs make up don't count
+pub(crate) fn idle_ms() -> i64 {
+    (unsafe { CGEventSourceSecondsSinceLastEventType(1, u32::MAX) } * 1000.0) as i64
+}
+
 // macOS shows its own dialog and adds this program to the Accessibility list
 pub(crate) fn ask_permission() {
     unsafe {
@@ -130,6 +138,11 @@ impl Element {
     pub(crate) fn set_text(&self, name: &str, value: &str) -> bool {
         let (Some(key), Some(v)) = (cfstr(name), cfstr(value)) else { return false };
         unsafe { AXUIElementSetAttributeValue(self.0 .0, key.0, v.0) == 0 }
+    }
+
+    pub(crate) fn perform(&self, action: &str) -> bool {
+        let Some(a) = cfstr(action) else { return false };
+        unsafe { AXUIElementPerformAction(self.0 .0, a.0) == 0 }
     }
 
     pub(crate) fn child(&self, name: &str) -> Option<Element> {
