@@ -819,37 +819,38 @@ mod tests {
         // regression: a message below the cursor with no receipt must NOT count as
         // unread. poll() can never redeliver it (id <= last_id), so a receipt-based
         // count would stick positive forever and ring the doorbell on undrainable mail.
+        // its own identity: the tests share the inbox folder
         let c = mem();
-        tool_register(&c, "astrub", "client", &json!({})).unwrap();
-        tool_register(&c, "astrub", "classic", &json!({})).unwrap();
+        tool_register(&c, "strand", "client", &json!({})).unwrap();
+        tool_register(&c, "strand", "classic", &json!({})).unwrap();
 
         // a real early message classic never receipted
-        tool_send(&c, "astrub", "classic", &json!({"to":"client","body":"old"})).unwrap();
-        assert_eq!(unread_count(&c, "astrub", "client"), 1);
+        tool_send(&c, "strand", "classic", &json!({"to":"client","body":"old"})).unwrap();
+        assert_eq!(unread_count(&c, "strand", "client"), 1);
 
         // force the cursor past it without writing a receipt (models the divergence
         // that stranded ids 3-32 below client's 5674 cursor on the live bus)
         let last: i64 = c.query_row("SELECT MAX(id) FROM messages", [], |r| r.get(0)).unwrap();
         c.execute(
-            "INSERT INTO cursors(team, alias, last_id) VALUES('astrub','client',?1) \
+            "INSERT INTO cursors(team, alias, last_id) VALUES('strand','client',?1) \
              ON CONFLICT(team, alias) DO UPDATE SET last_id=?1",
             params![last],
         ).unwrap();
 
         // no receipt exists, yet unread is 0 because poll can no longer reach it
         let has_receipt: i64 = c.query_row(
-            "SELECT COUNT(*) FROM receipts WHERE reader_team='astrub' AND reader_alias='client'",
+            "SELECT COUNT(*) FROM receipts WHERE reader_team='strand' AND reader_alias='client'",
             [], |r| r.get(0)).unwrap();
         assert_eq!(has_receipt, 0);
-        assert_eq!(unread_count(&c, "astrub", "client"), 0);
+        assert_eq!(unread_count(&c, "strand", "client"), 0);
         // the next flag refresh (poll/send) clears the stale positive
-        write_flag(&c, "astrub", "client");
-        assert_eq!(fs::read_to_string(flag_path("astrub", "client")).unwrap().trim(), "0");
+        write_flag(&c, "strand", "client");
+        assert_eq!(fs::read_to_string(flag_path("strand", "client")).unwrap().trim(), "0");
 
         // a fresh message past the cursor still counts
-        tool_send(&c, "astrub", "classic", &json!({"to":"client","body":"new"})).unwrap();
-        assert_eq!(unread_count(&c, "astrub", "client"), 1);
-        let _ = fs::remove_file(flag_path("astrub", "client"));
+        tool_send(&c, "strand", "classic", &json!({"to":"client","body":"new"})).unwrap();
+        assert_eq!(unread_count(&c, "strand", "client"), 1);
+        let _ = fs::remove_file(flag_path("strand", "client"));
     }
 
     #[test]
