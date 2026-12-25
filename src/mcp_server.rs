@@ -98,7 +98,7 @@ pub(crate) fn tools_list() -> Value {
         },
         {
             "name": "poll",
-            "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires (repos without wake hooks). Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master, and master_down says the master's session is not running (ask the user whether to take master). If role_changed is present, your role just changed: follow its next list.",
+            "description": "Fetch new messages since last poll; advances cursor. Call it after pool_join at session start, on every BUS: or POOL: ping, and once when a doorbell Monitor expires (repos without wake hooks). Excludes broadcast self-echo. Writes receipts. After pool_join each message has a channel: external (repo mail, master only), pool (other sessions of this repo) or ticket (a one-shot reply to you). A worker never gets external mail; external_withheld says how much waits for the master. If role_changed is present, your role just changed: follow its next list.",
             "inputSchema": {"type":"object","properties":{
                 "ack": {"type":"string","description":"optional, ignored — reserved; lets clients emit a well-formed arg"}
             }}
@@ -148,7 +148,7 @@ pub(crate) fn tools_list() -> Value {
         },
         {
             "name": "pool_join",
-            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool) or unassigned (no master set: the normal case, you receive the repo's external mail). If master_down is present, the master's session is not running: ask the user whether to take master. Arm every command in doorbells (the server instructions say how). Call again after the user renames the session.",
+            "description": "Join the pool of this repo: the private channel shared by every Claude session running in this repo or its worktrees. Call it at session start, after register. Returns your name (from the session title set with /rename, or a short id), your role and the exact doorbell commands to arm. Roles: master (the one session that reads and answers the repo's external mail), worker (sees only the pool), stand-in (the master's session is closed: you receive and answer the external mail until it is back) or unassigned (no master set: the normal case, you receive the repo's external mail). Arm every command in doorbells (the server instructions say how). Call again after the user renames the session.",
             "inputSchema": {"type":"object","properties":{
                 "name": {"type":"string","description":"optional fixed name; overrides the session title until another name is given"}
             }}

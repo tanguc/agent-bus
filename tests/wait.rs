@@ -224,3 +224,45 @@ fn no_identity_exits_quietly() {
     assert_eq!(code, 0);
     assert!(err.is_empty(), "{}", err);
 }
+
+// what the hook after a step prints for the agent, "" when it has nothing to say
+fn step(bus: &Bus, claude: u32, input: &str) -> String {
+    let mut c = bus.cmd().args(["wait", "--busy", "--team", "acme", "--as", "api"])
+        .env("CLAUDE_PID", claude.to_string())
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap();
+    c.stdin.take().unwrap().write_all(input.as_bytes()).unwrap();
+    let out = c.wait_with_output().unwrap();
+    assert!(out.status.success());
+    String::from_utf8_lossy(&out.stdout).into()
+}
+
+const STEP: &str = r#"{"session_id":"s1","hook_event_name":"PostToolBatch"}"#;
+
+#[test]
+fn a_working_session_hears_about_mail_after_its_step() {
+    let bus = setup();
+    let claude = fake_claude();
+    let pid = claude.id();
+    let mut w = bus.wait(pid, "s1", "Stop", "");
+    assert!(settle(&mut w, 1).is_none());
+    assert_eq!(step(&bus, pid, STEP), "", "no mail, nothing to say");
+
+    // the waiter leaves the turn alone, the step tells the agent, once
+    bus.send("the tv is down");
+    { let r = settle(&mut w, 2); assert!(r.is_none(), "no wake queued behind the turn: {:?}", r); }
+    assert_eq!(step(&bus, pid, r#"{"session_id":"s1","agent_id":"a1"}"#), "", "not for a subagent");
+    let said = step(&bus, pid, STEP);
+    assert!(said.contains(r#""hookEventName":"PostToolBatch""#) && said.contains("from acme/peer: the tv is down"), "{}", said);
+    assert_eq!(step(&bus, pid, STEP), "");
+    bus.send("still down");
+    assert!(step(&bus, pid, STEP).contains("2 external"));
+
+    // ignored until the end of the turn: the next waiter rings
+    let mut end = bus.wait(pid, "s1", "Stop", "");
+    let (code, err) = settle(&mut end, 5).expect("rings for what the turn left unread");
+    assert_eq!(code, 2, "{}", err);
+    assert_eq!(settle(&mut w, 5).expect("the older waiter steps aside").0, 0);
+    // that wake opened the next turn, its first steps lead to the poll
+    assert_eq!(step(&bus, pid, STEP), "");
+    kill(claude);
+}

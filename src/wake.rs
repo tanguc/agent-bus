@@ -3,7 +3,8 @@
 // idle. the newest waiter of a Claude process owns its state file and older ones exit 0.
 // a waiter exits 2 with a BUS: line on stderr when mail newer than the last wake shows
 // up, and Claude Code starts a turn with that line even in an idle session. the model
-// never arms or re-arms anything
+// never arms or re-arms anything. in the middle of a turn the PostToolBatch hook tells
+// it instead (presence.rs)
 
 use std::io::Read as _;
 use crate::db::{bus_home, flag_path, inbox_dir, now_ms, open_db};
@@ -16,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::fs;
 use std::io;
 use crate::watch::{next_timeout, Watch, Woke, FALLBACK};
-use crate::{hygiene, pool};
+use crate::{hygiene, pool, presence};
 use std::time::SystemTime;
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -28,29 +29,32 @@ const KEEP_SIDS: usize = 8;
 // an idle session deaf until the next prompt
 pub(crate) const HOOK_TIMEOUT_S: i64 = 604_800;
 const STALE_MS: i64 = 7 * 86_400_000;
-const EVENTS: [&str; 2] = ["SessionStart", "Stop"];
+const EVENTS: [&str; 3] = ["SessionStart", "Stop", "PostToolBatch"];
 
 #[derive(Default, Debug, PartialEq)]
-struct State {
-    pid: i32,
-    seen: i64,
-    sids: Vec<String>,
+pub(crate) struct State {
+    pub(crate) pid: i32,
+    pub(crate) seen: i64,
+    pub(crate) sids: Vec<String>,
+    // when the waiter started, or rang
+    pub(crate) at: i64,
 }
 
-fn wait_dir() -> PathBuf {
+pub(crate) fn wait_dir() -> PathBuf {
     bus_home().join("wait")
 }
 
-fn state_path(claude: u32) -> PathBuf {
+pub(crate) fn state_path(claude: u32) -> PathBuf {
     wait_dir().join(format!("{}.json", claude))
 }
 
-fn load(path: &Path) -> State {
+pub(crate) fn load(path: &Path) -> State {
     let v: Value = fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(json!({}));
     State {
         pid: v["pid"].as_i64().unwrap_or(0) as i32,
         seen: v["seen"].as_i64().unwrap_or(0),
         sids: v["sids"].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(String::from)).collect()).unwrap_or_default(),
+        at: v["at"].as_i64().unwrap_or(0),
     }
 }
 
@@ -67,9 +71,10 @@ fn save(path: &Path, st: &State) {
     }
 }
 
-// what the hook gets on stdin that the waiter uses: session_id
+// what the hooks get on stdin that is used here
 struct Input {
     sid: Option<String>,
+    subagent: bool,
 }
 
 fn read_input() -> Input {
@@ -80,12 +85,13 @@ fn read_input() -> Input {
     let v: Value = serde_json::from_str(&raw).unwrap_or(json!({}));
     Input {
         sid: v["session_id"].as_str().map(String::from).filter(|s| !s.is_empty()),
+        subagent: v["agent_id"].is_string(),
     }
 }
 
 // claude code sets CLAUDE_PID for hooks; the parent is the fallback because a single
 // command hook is exec'd straight from claude
-fn claude_pid() -> u32 {
+pub(crate) fn claude_pid() -> u32 {
     std::env::var("CLAUDE_PID").ok().and_then(|s| s.trim().parse().ok())
         .unwrap_or_else(std::os::unix::process::parent_id)
 }
@@ -99,20 +105,18 @@ fn remember(sids: &mut Vec<String>, sid: &str) {
     }
 }
 
-// the external mailbox belongs to the master once one is set. without a master one
+// the external mailbox belongs to the master while its session runs. otherwise one
 // session watches it: whoever holds the doorbell lock (a Monitor doorbell or a waiter)
 // keeps it, a dead or missing holder is taken over, and so is this session's previous
 // waiter. never steal from a live watcher
-fn external_mine(team: &str, alias: &str, sids: &[String], me: i32, prev: i32) -> bool {
+fn external_mine(conn: &Connection, team: &str, alias: &str, sids: &[String], me: i32, prev: i32) -> bool {
     let lock = lock_path(team, alias);
     let owner = watcher_pid(&lock);
-    if let Some((msid, _, _)) = pool::read_marker(team, alias) {
-        if !sids.contains(&msid) {
-            if owner == Some(me) {
-                let _ = fs::remove_file(&lock);
-            }
-            return false;
+    if !pool::reads_external(conn, team, alias, sids) {
+        if owner == Some(me) {
+            let _ = fs::remove_file(&lock);
         }
+        return false;
     }
     match owner {
         Some(p) if p == me => true,
@@ -137,7 +141,7 @@ fn external_newest(conn: &Connection, team: &str, alias: &str) -> (i64, i64) {
 }
 
 // (external unread, pool unread, newest unread id across what this session watches)
-fn scan(conn: &Connection, team: &str, alias: &str, sids: &[String], external: bool) -> (i64, i64, i64) {
+pub(crate) fn scan(conn: &Connection, team: &str, alias: &str, sids: &[String], external: bool) -> (i64, i64, i64) {
     let (mut ext, mut pooled, mut newest) = (0, 0, 0);
     if external {
         let (n, m) = external_newest(conn, team, alias);
@@ -153,7 +157,7 @@ fn scan(conn: &Connection, team: &str, alias: &str, sids: &[String], external: b
     (ext, pooled, newest)
 }
 
-pub(crate) fn ring_text(team: &str, alias: &str, ext: i64, pooled: i64) -> String {
+pub(crate) fn counts(ext: i64, pooled: i64) -> String {
     let mut parts = vec![];
     if ext > 0 {
         parts.push(format!("{} external", ext));
@@ -161,11 +165,15 @@ pub(crate) fn ring_text(team: &str, alias: &str, ext: i64, pooled: i64) -> Strin
     if pooled > 0 {
         parts.push(format!("{} in the pool", pooled));
     }
+    if parts.is_empty() { "unread".to_string() } else { parts.join(", ") }
+}
+
+pub(crate) fn ring_text(team: &str, alias: &str, ext: i64, pooled: i64) -> String {
     format!(
         "BUS: new mail for {}/{} ({}). This is the agent-bus wake hook, not an error: call poll() and act on the messages.",
         team,
         alias,
-        if parts.is_empty() { "unread".to_string() } else { parts.join(", ") }
+        counts(ext, pooled)
     )
 }
 
@@ -199,6 +207,11 @@ pub(crate) fn cli_wait(flags: &HashMap<String, String>) {
         return;
     }
     let sid = flags.get("session").cloned().or(input.sid).or_else(pool::session_id);
+    if flags.contains_key("busy") {
+        // a subagent has its own job, the main conversation reads the mail
+        if !input.subagent { presence::cli_busy(&team, &alias, sid); }
+        return;
+    }
     let claude = claude_pid();
     let me = std::process::id() as i32;
     let path = state_path(claude);
@@ -236,10 +249,12 @@ pub(crate) fn cli_wait(flags: &HashMap<String, String>) {
         if !hygiene::pid_alive(claude as i32) {
             return;
         }
-        let ext = external_mine(&team, &alias, &cur.sids, me, prev);
+        let ext = external_mine(&conn, &team, &alias, &cur.sids, me, prev);
         let (n_ext, n_pool, newest) = scan(&conn, &team, &alias, &cur.sids, ext);
-        if newest > cur.seen {
-            save(&path, &State { pid: me, seen: newest, sids: cur.sids });
+        // in the middle of a turn a wake would only queue an extra turn behind it: the busy
+        // hook tells the session, and the waiter of the next Stop rings for what is left
+        if newest > cur.seen && !presence::mid_turn(claude, cur.at) {
+            save(&path, &State { pid: me, seen: newest, sids: cur.sids, at: 0 });
             eprintln!("{}", ring_text(&team, &alias, n_ext, n_pool));
             std::process::exit(2);
         }
@@ -265,7 +280,16 @@ fn is_wait_hook(cmd: &str) -> bool {
 // rewakeMessage and rewakeSummary replace the "Stop hook blocking error" label. they are
 // internal fields in claude code 2.1.346 (tested, see docs/wake.md); if a later release
 // rejects them, `agent-bus wake on` after removing them here rewires every repo
-fn wait_hook(team: &str, alias: &str) -> Value {
+fn wait_hook(event: &str, team: &str, alias: &str) -> Value {
+    if event == "PostToolBatch" {
+        // claude waits for this one after every step. exit 2 would stop the turn, and an
+        // agent-bus older than --busy exits 2 on the flag, hence || true
+        return json!({
+            "type": "command",
+            "command": format!("{} --busy 2>/dev/null || true", wait_command(team, alias)),
+            "timeout": 5,
+        });
+    }
     json!({
         "type": "command",
         "command": wait_command(team, alias),
@@ -311,9 +335,8 @@ pub(crate) fn wired(repo: &Path, team: &str, alias: &str) -> Wired {
     if found.is_empty() {
         return Wired::No;
     }
-    let want = wait_hook(team, alias);
     let ok = found.len() == EVENTS.len()
-        && EVENTS.iter().all(|ev| found.iter().any(|(e, h)| e == ev && *h == want));
+        && EVENTS.iter().all(|ev| found.iter().any(|(e, h)| e == ev && *h == wait_hook(ev, team, alias)));
     if ok { Wired::Yes } else { Wired::Stale }
 }
 
@@ -332,7 +355,7 @@ pub(crate) fn repo_hooks_here() -> bool {
     !wait_hooks(&root).is_empty()
 }
 
-// strips every wait hook, then with on adds the canonical pair. other hooks and settings
+// strips every wait hook, then with on adds the canonical set. other hooks and settings
 // stay as they are. returns whether the file changed
 pub(crate) fn set_hooks(repo: &Path, team: &str, alias: &str, on: bool) -> io::Result<bool> {
     let path = settings_path(repo);
@@ -359,7 +382,7 @@ pub(crate) fn set_hooks(repo: &Path, team: &str, alias: &str, on: bool) -> io::R
         for ev in EVENTS {
             let list = hooks.entry(ev.to_string()).or_insert_with(|| json!([]));
             if let Some(l) = list.as_array_mut() {
-                l.push(json!({"hooks": [wait_hook(team, alias)]}));
+                l.push(json!({"hooks": [wait_hook(ev, team, alias)]}));
             }
         }
     }
@@ -417,7 +440,7 @@ pub(crate) fn cli_wake(flags: &HashMap<String, String>, pos: &[String]) {
     }
     let state = wired(&cwd, &team, &alias);
     let text = match state {
-        Wired::Yes => "on: SessionStart and Stop start `agent-bus wait`, which wakes the session on new mail. no Monitor needed",
+        Wired::Yes => "on: new mail wakes an idle session, and a working one hears about it after its current step. no Monitor needed",
         Wired::Stale => "stale: wait hooks are present but not canonical. run 'agent-bus wake on'",
         Wired::No => "off: sessions here use Monitor doorbells",
     };
@@ -463,6 +486,9 @@ mod tests {
         assert_eq!(h["asyncRewake"], true);
         assert_eq!(h["async"], true);
         assert_eq!(h["timeout"], HOOK_TIMEOUT_S);
+        // the hook that runs in the middle of a turn can never stop it
+        let b = &v["hooks"]["PostToolBatch"][0]["hooks"][0];
+        assert!(b["command"].as_str().unwrap().ends_with("--busy 2>/dev/null || true") && b.get("asyncRewake").is_none());
         // the managed SessionStart doctor hook is still canonical next to the wait hook
         assert!(session_hook_is_canonical(&p, "acme", "api"));
         assert!(set_hooks(&d, "acme", "api", false).unwrap());

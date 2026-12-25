@@ -255,6 +255,9 @@ pub(crate) fn tool_send(conn: &Connection, team: &str, alias: &str, args: &Value
             ));
         }
     }
+    if let Some(r) = crate::presence::recipient(conn, &format!("{}/{}", rt, ra)) {
+        out["recipient"] = r;
+    }
     Ok(out)
 }
 

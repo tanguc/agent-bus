@@ -105,7 +105,6 @@ pub(crate) fn emit(cmd: &str, v: &Value, flags: &HashMap<String, String>) {
             if let Some(n) = v["external_withheld"].as_i64() {
                 println!("○ {} external message{} waiting for the master (you are a worker)", n, plural(n as usize));
             }
-            if let Some(w) = v["master_down"]["why"].as_str() { println!("! {}", w); }
             let msgs = v["messages"].as_array().cloned().unwrap_or_default();
             if msgs.is_empty() {
                 println!("○ no {}messages", if cmd == "poll" { "new " } else { "" });
@@ -118,6 +117,7 @@ pub(crate) fn emit(cmd: &str, v: &Value, flags: &HashMap<String, String>) {
         "send" => {
             println!("● sent #{} → {}", v["id"].as_i64().unwrap_or(0), v["to"].as_str().unwrap_or("?"));
             if let Some(t) = v["task_id"].as_str() { println!("  task {}", t); }
+            if let Some(n) = v["recipient"]["note"].as_str() { println!("  {}", n); }
             if let Some(w) = v["warning"].as_str() {
                 println!("! {}", w);
                 if let Some(k) = v["known_peers"].as_array() {
@@ -581,7 +581,7 @@ pub(crate) fn cli_whoami(flags: &HashMap<String, String>) {
 // positionals used to be silently discarded, so `unregister foo --team t` dropped
 // `foo` and fell back to the caller's own alias — deleting the wrong peer
 // valueless flags must not swallow the next token, or `--unread foo` eats `foo`
-const BOOL_FLAGS: &[&str] = &["json", "help", "h", "unread", "no-interactive", "force", "fix", "quiet", "repair", "once", "all", "guests", "ephemeral"];
+const BOOL_FLAGS: &[&str] = &["json", "help", "h", "unread", "no-interactive", "force", "fix", "quiet", "repair", "once", "all", "guests", "ephemeral", "busy"];
 
 #[cfg(test)]
 fn parse_args(args: &[String]) -> (HashMap<String, String>, Vec<String>) {
@@ -745,7 +745,7 @@ pub(crate) fn spec(cmd: &str) -> (&'static [&'static str], usize) {
         "doctor"               => (&["team", "as", "quiet", "repair"], 0),
         "install-hook"         => (&[], 0),
         "doorbell"             => (&["team", "as", "once", "session"], 1), // positional: "check"
-        "wait"                 => (&["team", "as", "session"], 0),
+        "wait"                 => (&["team", "as", "session", "busy"], 0),
         "wake"                 => (&["team", "as", "json"], 1), // positional: on | off | status
         "chat-wake"            => (&["json"], 1),               // positional: on | off | status
         "events"               => (&["choice", "all"], 2),      // positionals: [ack <id>]
@@ -772,6 +772,7 @@ pub(crate) fn usage() -> &'static str {
      doorbell [--team t --as a] [--once] [--session id]   self-healing inbound-mail watcher;\n\
      \x20                            --session watches one session's pool mailbox\n\
      wait [--team t --as a] [--session id]   asyncRewake hook: exits 2 with a BUS: line on new mail\n\
+     wait --busy                   PostToolBatch hook: tells a working session about new mail\n\
      wake [on|off|status]          wire the wait hooks into this repo (docs/wake.md)\n\
      chat-wake [on|off|check|status]   macOS: wake chats of the Claude desktop app on new mail\n\
      events [--all]                what agent-bus changed here and what to do about it\n\

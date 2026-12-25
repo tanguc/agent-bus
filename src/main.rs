@@ -48,6 +48,7 @@ mod mailbox;
 mod mcp;
 mod mcp_server;
 mod pool;
+mod presence;
 mod release;
 mod stats;
 mod tab;

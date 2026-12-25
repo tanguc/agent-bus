@@ -286,6 +286,8 @@ fn unread_matches_poll_for_pool_and_tickets() {
     as_sid(Some("w1"));
     pool::tool_pool_join(&c, "repo", "app", &json!({"name": "helper"})).unwrap();
     as_sid(Some("m1"));
+    c.execute("INSERT INTO procs(pid, kind, identity, session_id, started_at, last_seen) VALUES(?1, 'serve', 'repo/app', 'm1', ?2, ?2)",
+        params![std::process::id() as i64, crate::db::now_ms()]).unwrap();
     pool::tool_pool_role(&c, "repo", "app", &json!({"action": "take"})).unwrap();
     pool::send(&c, "repo", "app", &json!({"to": "pool:helper", "body": "do x"})).unwrap();
     pool::send(&c, "repo", "app", &json!({"to": "pool:*", "body": "fyi"})).unwrap();

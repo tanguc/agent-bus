@@ -45,24 +45,36 @@ Sources: the hooks reference (`code.claude.com/docs/en/hooks.md`, sections "Run 
 
 ## How agent-bus uses it
 
-`agent-bus wake on` (run in the repo) adds two hooks to `.claude/settings.local.json`, next to the managed SessionStart doctor hook, which stays:
+`agent-bus wake on` (run in the repo) adds three hooks to `.claude/settings.local.json`, next to the managed SessionStart doctor hook, which stays:
 
 ```json
 {"type": "command", "command": "agent-bus wait --team acme --as api",
  "async": true, "asyncRewake": true, "timeout": 604800}
 ```
 
-one under `SessionStart`, one under `Stop`. `agent-bus wake off` removes them, `agent-bus wake` shows the state. `doctor` reports a `wake_hook` check: `ok` when wired, `info` when absent (never added by `--repair`), `warn` when stale, which `--repair` rewires.
+one under `SessionStart`, one under `Stop`, and `agent-bus wait --busy` under `PostToolBatch` (see [In the middle of a turn](#in-the-middle-of-a-turn)). `agent-bus wake off` removes them, `agent-bus wake` shows the state. `doctor` reports a `wake_hook` check: `ok` when wired, `info` when absent (never added by `--repair`), `warn` when stale, which `--repair` rewires.
 
 `agent-bus wait`:
 
 - reads `session_id` from the hook JSON on stdin and keys its state on the Claude Code process (`CLAUDE_PID`), in `~/.agent-bus/wait/<pid>.json`: the newest waiter's pid, the newest message id it woke the session for, and the session ids this process has had. A new waiter writes its pid there; an older one sees the change at once and exits 0 without output.
 - watches the pool mailbox of every remembered session id that joined the pool. After `/clear` the hook gets a new session id while the MCP server keeps its launch id, so both are kept.
-- watches the external mailbox when this session may read it: it is the master, or no master is set and nobody else holds the doorbell lock (`<alias>.watcher.pid`). A live Monitor doorbell keeps the lock; a dead holder or this session's previous waiter is taken over.
+- watches the external mailbox when this session may read it: it is the master, or no master is set or running, and nobody else holds the doorbell lock (`<alias>.watcher.pid`). A live Monitor doorbell keeps the lock; a dead holder or this session's previous waiter is taken over.
 - exits 2 with `BUS: new mail for acme/api (2 external, 1 in the pool). This is the agent-bus wake hook, not an error: call poll() and act on the messages.` on stderr as soon as there is unread mail newer than the last wake. Mail the model leaves unread does not wake it again; newer mail does.
 - rings on every `SessionStart` too (`startup`, `resume`, `/clear`, `/compact`) when unread mail is waiting, so a window opened after a peer wrote to it starts handling that mail without a prompt.
 - exits 0 when Claude Code is gone, and Claude Code itself sends SIGTERM to its hooks on exit.
 - sleeps until a file it cares about changes, see below.
+
+### In the middle of a turn
+
+A wake that comes during a turn is queued until the turn ends, and an autonomous agent can work for hours in one turn. So Claude Code also runs `agent-bus wait --busy` after every step: `PostToolBatch` fires once when all tool calls of a step are done, right before the next model request. When there is new mail, the hook returns it as `additionalContext`: how much, and the sender and first 140 characters of the last three external messages. The agent decides whether to read it now or at the end. It is told once per batch of mail, subagents are not told, and nothing is marked read.
+
+- The hook writes the time of the step to `~/.agent-bus/wait/<pid>.busy`. A step newer than the running waiter means a turn is going on, and the waiter then doesn't ring: the wake would only add an extra turn behind the current one. The waiter that the next `Stop` starts rings for whatever is still unread.
+- Pressing Esc ends a turn without a `Stop`. Ten minutes after the last step the waiter rings again, which is also what happens during a step longer than that.
+- A session that was just woken gets a minute to call `poll` before the hook mentions the same mail.
+- The hook reads the flag files first and opens the database only when one says there is mail.
+- Claude Code waits for this hook, and exit code 2 would stop the turn. The command therefore ends in `|| true`, which also covers an agent-bus too old to know `--busy`, and has a 5 second timeout.
+
+The same files tell a sender what the recipient is doing: `send` returns `recipient` with `idle`, `busy`, `open` or `closed`.
 
 ### How a waiter notices mail
 

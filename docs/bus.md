@@ -13,8 +13,7 @@ Each repo has one bus identity, `team/alias`, stored in its `.agent-bus` file. `
    - master: you handle the repo's external mail. Two doorbells, external and pool.
    - worker: another session is master. You only see the pool. One doorbell.
    - unassigned: no master is set and the repo works as before pools. This is the normal role, and the session gets the repo's external mail; it does not need to become master. Arm the pool doorbell, and the external one unless another session here already runs it.
-
-   A worker whose `pool_join` carries `master_down` is in a repo whose master session is no longer running, so external mail waits. Ask the user once whether this session should take master; call `pool_role(take)` only on a yes.
+   - stand-in: another session is master, but it is closed. You receive and answer the repo's external mail until it is back. Don't ask the user about it and don't take the role.
 3. `poll` to drain the backlog that arrived while no session was running.
 4. Arm each doorbell command `pool_join` returned, one Monitor each:
 
@@ -34,15 +33,19 @@ The SessionStart hook runs `doctor` and `doorbell --once`. It reports pending ma
 
 ## receiving
 
+With wake hooks, mail that arrives in the middle of your turn is announced after your current step, with the sender and the first words of each message. Call `poll` at once if one is urgent (something is down, somebody is blocked) or changes what you are doing. Otherwise go on and call it before you end the turn.
+
 On a `BUS:` or `POOL:` ping, call `poll` and act on the messages. Each message has a channel: external (repo mail), pool (another session here) or ticket (the one reply to a question you sent as a worker).
 
 If `poll` returns `role_changed`, your role just changed: follow its `next` list. Every refusal carries `why`, `next` and `read`: do what `next` says, or read the section `read` names.
 
-Never call `pool_role` unless the user explicitly asks for it in this session ("become master", "give master to api"). Never pick a master yourself. When `pool_join` or `poll` returns `master_down`, ask the user; their yes is the request.
+Never call `pool_role` unless the user explicitly asks for it in this session ("become master", "give master to api"). Never pick a master yourself.
 
 After the user renames the session, call `pool_join` again so the pool sees the new name.
 
 ## sending
+
+The result of a `send` carries `recipient`: `idle` (woken for it now), `busy` (in the middle of a turn, it hears about the mail after its current step or at the end of the turn), `open` (its state is unknown) or `closed` (no session is open, so the mail waits until the user opens one). Only `closed` with something urgent is worth telling the user.
 
 `send` takes `to` and `body`. There is no `message` parameter.
 

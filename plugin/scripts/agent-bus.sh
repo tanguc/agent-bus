@@ -31,7 +31,10 @@ for bin in \
   "$(command -v agent-bus)" \
   "$cached"
 do
-  recent "$bin" && exec "$bin" "$@"
+  recent "$bin" || continue
+  # runs in the middle of a turn, where a failure (an agent-bus without --busy) would stop it
+  [ "$2" = --busy ] && { "$bin" "$@" 2>/dev/null; exit 0; }
+  exec "$bin" "$@"
 done
 
 # a hook must never fail a session or race the server for the download

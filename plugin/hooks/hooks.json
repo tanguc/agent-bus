@@ -38,6 +38,22 @@
           }
         ]
       }
+    ],
+    "PostToolBatch": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh",
+            "args": [
+              "${CLAUDE_PLUGIN_ROOT}/scripts/agent-bus.sh",
+              "wait",
+              "--busy"
+            ],
+            "timeout": 5
+          }
+        ]
+      }
     ]
   }
 }

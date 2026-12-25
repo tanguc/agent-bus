@@ -12,7 +12,7 @@ pub(crate) fn lock_path(team: &str, alias: &str) -> PathBuf {
     inbox_dir().join(team).join(format!("{}.watcher.pid", alias))
 }
 
-fn read_flag_count(path: &Path) -> i64 {
+pub(crate) fn read_flag_count(path: &Path) -> i64 {
     fs::read_to_string(path).ok()
         .and_then(|s| s.trim().parse::<i64>().ok()).unwrap_or(0)
 }
@@ -124,7 +124,8 @@ pub(crate) fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
     if let Some(p) = flag.parent() { fs::create_dir_all(p).ok(); }
 
     // external mail belongs to the pool's master once one is set
-    if let Some(line) = pool::external_fence(&team, &alias) {
+    let conn = open_db();
+    if let Some(line) = pool::external_fence(&conn, &team, &alias) {
         if !once { println!("{}", line); }
         return;
     }
@@ -147,7 +148,7 @@ pub(crate) fn cli_doorbell(flags: &HashMap<String, String>, pos: &[String]) {
         std::process::id() as i32,
         || Watch::arm(&dirs, &files, &[]),
         || ring_doorbell(&team, &alias),
-        move || pool::external_fence(&t, &a).or_else(|| hb.tick()),
+        move || pool::external_fence(&conn, &t, &a).or_else(|| hb.tick()),
     );
 }
 

@@ -127,7 +127,7 @@ Monitor(persistent:true, timeout_ms:1800000, command: agent-bus doorbell --team 
 
 A Monitor stops after 30 minutes at most. When its expiry notice arrives, poll once and arm it again. The SessionStart hook runs `doorbell --once` but never polls. Codex and Copilot have no background watcher: call `poll()` at the start of each turn. Details and the reasoning behind the rules: [docs/doorbell.md](doorbell.md).
 
-In Claude Code you can skip the Monitor entirely: `install` wires it for new repos, and `agent-bus wake on` in an existing repo adds `asyncRewake` hooks that run `agent-bus wait` at session start and after every turn. It covers external mail and the pool, and Claude Code starts a turn when mail arrives, even in an idle session. Nothing to arm or re-arm, and `/goal` is not held up by a running Monitor. See [docs/wake.md](wake.md).
+In Claude Code you can skip the Monitor entirely: `install` wires it for new repos, and `agent-bus wake on` in an existing repo adds `asyncRewake` hooks that run `agent-bus wait` at session start and after every turn. It covers external mail and the pool, and Claude Code starts a turn when mail arrives, even in an idle session. A session in the middle of a turn hears about it after its current step. Nothing to arm or re-arm, and `/goal` is not held up by a running Monitor. See [docs/wake.md](wake.md).
 
 ## Config drift
 
