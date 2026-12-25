@@ -37,7 +37,8 @@ Several tabs in one repo look the same. agent-bus tells the terminal which sessi
 
 This works in iTerm2 and WezTerm, which can keep a value per tab. It doesn't touch the title that Claude Code sets, so you choose where the name shows. The value is the user variable `agentBus`, and it is removed when the session ends.
 
-- **iTerm2:** double-click the tab (Edit Tab Title) and enter `\(currentSession.user.agentBus?)`, or put that in the tab title of the profile. A badge works too: `\(user.agentBus?)` in Settings > Profiles > General.
+- **iTerm2, badge:** put `\(user.agentBus)` in the badge field of the profile (Settings > Profiles > General).
+- **iTerm2, tab title:** a title function registered by a Python API script can take `currentSession.user.agentBus?` as an argument and return the folder when it is empty. The value alone as a title has no such fallback, so tabs without an agent would lose their name.
 - **WezTerm:** read `pane:get_user_vars().agentBus` in a `format-tab-title` handler.
 
 ## members
