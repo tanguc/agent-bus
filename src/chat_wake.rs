@@ -330,19 +330,21 @@ mod os {
             .collect()
     }
 
-    fn find(e: &Element, depth: u32, into_pages: bool, want: &dyn Fn(&str, &Element) -> bool, out: &mut Vec<Element>) {
+    // never looks inside a page it comes across: a chat holds its artifact as a page of its
+    // own, which can have thousands of elements and look like anything, a message box too
+    fn find(e: &Element, depth: u32, want: &dyn Fn(&str, &Element) -> bool, out: &mut Vec<Element>) {
         if depth > 80 { return; }
         for c in e.children() {
             let role = c.text("AXRole");
             let hit = want(&role, &c);
-            if into_pages || role != "AXWebArea" { find(&c, depth + 1, into_pages, want, out); }
+            if role != "AXWebArea" { find(&c, depth + 1, want, out); }
             if hit { out.push(c); }
         }
     }
 
     fn all(e: &Element, want: &dyn Fn(&str, &Element) -> bool) -> Vec<Element> {
         let mut out = vec![];
-        find(e, 0, true, want, &mut out);
+        find(e, 0, want, &mut out);
         out
     }
 
@@ -365,12 +367,12 @@ mod os {
             let Some(app) = Element::app(*pid) else { continue };
             app.set_flag("AXManualAccessibility", true);
             let mut areas = vec![];
-            find(&app, 0, false, &|role, _| role == "AXWebArea", &mut areas);
+            find(&app, 0, &|role, _| role == "AXWebArea", &mut areas);
             // a window on another desktop (Space) is missing from the children of the app, but
             // the app still names it as its main window
             if areas.is_empty() {
                 for w in ["AXMainWindow", "AXFocusedWindow"].iter().filter_map(|k| app.child(k)) {
-                    find(&w, 0, false, &|role, _| role == "AXWebArea", &mut areas);
+                    find(&w, 0, &|role, _| role == "AXWebArea", &mut areas);
                     if !areas.is_empty() { break; }
                 }
             }
@@ -422,17 +424,13 @@ mod os {
             !all(&self.page, &|role, e| role == "AXStaticText" && e.text("AXValue").contains(needle)).is_empty()
         }
 
-        // the sidebar, not the frames of an artifact, which can hold thousands of elements
+        // in the sidebar
         fn link_to(&self, chat: &str) -> Option<Element> {
-            let mut out = vec![];
-            find(&self.page, 0, false, &|role, e| role == "AXLink" && chat_id(&e.text("AXURL")) == Some(chat), &mut out);
-            out.into_iter().next()
+            all(&self.page, &|role, e| role == "AXLink" && chat_id(&e.text("AXURL")) == Some(chat)).into_iter().next()
         }
 
         fn has_draft(&self) -> bool {
-            let mut out = vec![];
-            find(&self.page, 0, false, &|role, e| ["AXTextArea", "AXTextField"].contains(&role) && !e.text("AXValue").trim().is_empty(), &mut out);
-            !out.is_empty()
+            !all(&self.page, &|role, e| ["AXTextArea", "AXTextField"].contains(&role) && !e.text("AXValue").trim().is_empty()).is_empty()
         }
 
         fn usable(&self) -> bool { self.page.in_view() || stays_live(self.pid) }
