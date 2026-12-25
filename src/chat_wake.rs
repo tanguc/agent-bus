@@ -170,6 +170,9 @@ pub(crate) fn offer(team: &str, alias: &str, again: bool) -> Option<String> {
 const HOLD_MS: i64 = 60_000;
 #[cfg(target_os = "macos")]
 const REST_MS: i64 = 30_000;
+// a hidden page can show an answer in progress long after it ended
+#[cfg(target_os = "macos")]
+const OLD_ANSWER_MS: i64 = 5 * 60_000;
 
 #[derive(Default)]
 struct Chat {
@@ -258,10 +261,11 @@ mod os {
     use std::time::Duration;
 
     const NO_BOX: &str = "the message box was not found";
-    const OUT_OF_VIEW: &str = "its window is hidden, it will be brought up once the Mac has not been used for 3 minutes";
+    const OUT_OF_VIEW: &str = "its window is hidden but the app is in front";
     const NOT_OPEN: &str = "another chat is open, it will be opened once the Mac has not been used for 3 minutes";
     const NO_LINK: &str = "that chat is not in the sidebar of an open Claude app: open the app, or pin the chat";
     const BUSY: &str = "claude is busy in that chat";
+    const DRAFT: &str = "there is a draft in the message box";
     const BUSY_OTHER: &str = "claude is busy in the chat that is open";
     const STILL_HIDDEN: &str = "its window could not be brought up";
     const DID_NOT_OPEN: &str = "the chat did not open from the sidebar";
@@ -450,13 +454,32 @@ mod os {
             false
         }
 
-        fn wake(&self, line: &str) -> Result<(), &'static str> {
-            if !self.usable() { return Err(OUT_OF_VIEW); }
+        // a window nobody can see. its page shows the state it was hidden in, but still takes
+        // text and Return. nobody can have started a draft since; an answer may have ended.
+        // whether the line went out doesn't show, only that the mail gets read, so there is no
+        // second try before AGAIN_MIN
+        fn wake_unseen(&self, line: &str, waited: i64) -> Result<(), &'static str> {
+            // typed into from another desktop, or about to be looked at
+            if self.app.flag("AXFrontmost") { return Err(OUT_OF_VIEW); }
+            if self.button(is_stop) && waited < OLD_ANSWER_MS { return Err(BUSY); }
+            let input = self.input()?;
+            let value = input.text("AXValue");
+            if !value.trim().is_empty() && value.trim() != line { return Err(DRAFT); }
+            input.set_text("AXValue", line);
+            nap(1000);
+            input.set_flag("AXFocused", true);
+            nap(500);
+            ax::press_return(self.pid);
+            Ok(())
+        }
+
+        fn wake(&self, line: &str, waited: i64) -> Result<(), &'static str> {
+            if !self.usable() { return self.wake_unseen(line, waited); }
             if self.button(is_stop) { return Err(BUSY); }
             let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
             // our own line may be left from a try that failed
-            if !value().is_empty() && value() != line { return Err("there is a draft in the message box"); }
+            if !value().is_empty() && value() != line { return Err(DRAFT); }
             // the user may be typing somewhere else in the app, in an artifact for example
             if self.app.flag("AXFrontmost") && !input.flag("AXFocused") {
                 let typing = self.app.child("AXFocusedUIElement")
@@ -504,13 +527,17 @@ mod os {
         let pid = from.pid;
         if open.is_none() && !may_switch(away, from.page.in_view(), stays_live(pid)) { return Err(NOT_OPEN); }
         if open.is_none() && !resting(pid) { return Err(BUSY_OTHER); }
+        if open.is_some() {
+            // a wake in a window that shows can be checked, so prefer that. one that stays
+            // hidden, as on a locked screen, works too
+            if away && !from.usable() && !screen_in_use() { from.bring_up(); }
+            return pages(&[pid]).into_iter().find(|p| p.id == chat).ok_or(NO_LINK);
+        }
         if !from.usable() {
-            if !away { return Err(OUT_OF_VIEW); }
             if screen_in_use() { return Err("its window is hidden, and a film or a call has the screen"); }
             if !from.bring_up() { return Err(STILL_HIDDEN); }
         }
         let now = |want: &dyn Fn(&Page) -> bool| pages(&[pid]).into_iter().find(|p| want(p));
-        if let Some(p) = now(&|p| p.id == chat) { return Ok(p); }
         // look again: a hidden page showed an old state
         let (p, link) = now(&|p| p.link_to(chat).is_some()).and_then(|p| p.link_to(chat).map(|l| (p, l))).ok_or(NO_LINK)?;
         if p.button(is_stop) { return Err(BUSY_OTHER); }
@@ -684,10 +711,11 @@ mod os {
                     else if !may_send { Err("woken too often, waiting") }
                     else {
                         let was = shown.iter().any(|p| p.id == chat);
+                        let waited = if c.since == 0 { i64::MAX } else { now - c.since };
                         let resting = |pid: i32| woke_at.get(&pid).map(|t| now_ms() - t > REST_MS).unwrap_or(true);
                         reach(&shown, &chat, away(), &resting).and_then(|p| {
                             moved = !was;
-                            let r = p.wake(&line());
+                            let r = p.wake(&line(), waited);
                             let v = version_of(p.pid, &mut app_versions);
                             if r.is_ok() { save_version(&v, WORKS); woke_at.insert(p.pid, now_ms()); }
                             // the page may have changed since the last look
@@ -799,6 +827,9 @@ mod os {
         for n in names { println!("  {}", n); }
         if l.is_empty() { println!("  no chat linked yet: say \"check your mailbox\" in a chat that joined the bus"); }
         for (v, r) in versions() { println!("  {}", describe(&v, r["result"].as_str())); }
+        if on && apps().iter().any(|p| !stays_live(*p)) {
+            println!("  a hidden window can only be woken for the chat it shows: start Claude with {} (docs/desktop.md)", LIVE_OPTION);
+        }
         println!("log: {}", dir().join("log").display());
         if action == "on" && !on { std::process::exit(1); }
     }

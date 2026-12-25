@@ -48,14 +48,14 @@ An app window shows one chat at a time. What happens to mail for another chat, o
 | | You use the Mac | Nobody touched it for 3 minutes |
 |---|---|---|
 | The chat is open and in view | woken | woken |
-| The chat is open, its window is hidden | waits, or woken with the option below | the window comes to the front, then woken |
+| The chat is open, its window is hidden | woken, the window stays where it is | the window comes to the front, then woken |
 | Another chat is open | waits, or opened and woken if the window is hidden and the app has the option below | opened from the sidebar, then woken |
 
 So chats keep working while you are away. When you come back, the app can show a different chat than the one you left. The watcher doesn't leave a chat with a draft or an answer in progress, and doesn't bring a window up over a film or a call. The app has to be running, and the chat has to be in its sidebar: pin a chat you use for this, so that it stays there.
 
 A woken chat that doesn't read its mail, because of a usage limit for example, is asked again after 10 and 30 minutes, then 1, 2 and 4 hours.
 
-Without this option a page stands still while nobody sees it, and the watcher could miss a draft or an answer in progress. With it, hidden windows work too while you are at the Mac:
+A hidden page stands still, as it was when you last saw it. That is enough to wake the chat it shows, but not to open another one. The watcher can't see the line go out there, so it relies on the mail being read, and an answer that was in progress when you hid the window can hold mail back for 5 minutes. With this option hidden pages stay up to date, and other chats can be opened there while you are at the Mac:
 
 ```sh
 open -a Claude --args --disable-backgrounding-occluded-windows
