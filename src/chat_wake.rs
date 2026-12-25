@@ -15,6 +15,8 @@ const LINE: &str = "check your mailbox (automatic: new mail arrived, this answer
 // for an answer the user approved on the Mac (approve.rs): the only one that goes out while
 // a question is open
 const LINE_ANSWER: &str = "check your mailbox (automatic: the user's answer arrived)";
+// sends a folder that was added. the app attaches it to the next message only
+const LINE_FOLDER: &str = "I share this folder with you (automatic: what to do with it comes by mail)";
 const CODE_TTL_MS: i64 = 30 * 60_000;
 const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -316,6 +318,7 @@ pub(crate) mod os {
     const BUSY_OTHER: &str = "claude is busy in the chat that is open";
     const STILL_HIDDEN: &str = "its window could not be brought up";
     const DID_NOT_OPEN: &str = "the chat did not open from the sidebar";
+    const BOX_OPEN: &str = "the Claude app shows a box there that waits for your click";
     const NOT_TAKEN: &str = "the app did not take the line";
     const PANEL: &str = "open-panel";
     const PATH_WINDOW: &str = "GoToWindow";
@@ -545,6 +548,7 @@ pub(crate) mod os {
         fn wake_unseen(&self, line: &str, waited: i64, answer: bool) -> Result<(), &'static str> {
             // typed into from another desktop, or about to be looked at
             if self.app.flag("AXFrontmost") { return Err(OUT_OF_VIEW); }
+            if self.panel().is_some() { return Err(BOX_OPEN); }
             if !answer && self.asking() { return Err(ASKING); }
             if self.button(is_stop) && waited < OLD_ANSWER_MS { return Err(BUSY); }
             let input = self.input()?;
@@ -561,6 +565,7 @@ pub(crate) mod os {
         fn wake(&self, line: &str, waited: i64, answer: bool) -> Result<(), &'static str> {
             if !self.usable() { return self.wake_unseen(line, waited, answer); }
             if !answer && self.asking() { return Err(ASKING); }
+            if self.panel().is_some() { return Err(BOX_OPEN); }
             if self.button(is_stop) { return Err(BUSY); }
             let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
@@ -583,6 +588,8 @@ pub(crate) mod os {
                     nap(250);
                     if value() != line { return Ok(()); }
                 }
+                // a folder in the message: the app asks the user first and sends it after the yes
+                if self.panel().is_some() { return Err(BOX_OPEN); }
             }
             // it may be in the box without showing, so take it out in that case too
             if value().is_empty() || value() == line { input.set_text("AXValue", ""); }
@@ -592,16 +599,18 @@ pub(crate) mod os {
 
     // adds a folder to a chat with the clicks the user would make: +, Add folder, the path,
     // Open. the user said yes to the agent that asked (share_folder in approve.rs). the window of macOS
-    // takes the path only from the keyboard, so the app has to be in front for some seconds
-    fn add_folder(shown: &[Page], chat: &str, folder: &str, resting: &dyn Fn(i32) -> bool) -> Result<(), &'static str> {
+    // takes the path only from the keyboard, so the app has to be in front for some seconds.
+    // true when the app then asks the user to allow it. that box is for the user alone: it is
+    // the one step no agent can take, so it stays in front and nothing here clicks it
+    fn add_folder(shown: &[Page], chat: &str, folder: &str, resting: &dyn Fn(i32) -> bool) -> Result<bool, &'static str> {
         let before = Element::front_app();
         // the user agreed to it just now and expects the window to change
         let r = reach(shown, chat, true, resting).and_then(|p| {
             let r = p.choose_folder(folder);
             if r.is_err() { p.close_panel(); }
-            r
+            r.map(|_| p.send_folder())
         });
-        if let Some(b) = before { b.set_flag("AXFrontmost", true); }
+        if let Some(b) = before.filter(|_| r != Ok(true)) { b.set_flag("AXFrontmost", true); }
         r
     }
 
@@ -676,6 +685,23 @@ pub(crate) mod os {
                 if at.text("AXValue") != name || !rows.is_empty() { return None; }
                 all(&panel, &|role, e| role == "AXButton" && e.text("AXIdentifier") == "OKButton" && e.flag("AXEnabled")).into_iter().next()
             }).ok_or("the folder window did not show that folder")
+        }
+
+        // whether the app asks the user now. with a draft or an answer in progress the folder
+        // stays attached and goes out with the next message
+        fn send_folder(&self) -> bool {
+            let Ok(input) = self.input() else { return false };
+            if self.button(is_stop) || self.asking() || !input.text("AXValue").trim().is_empty() { return false; }
+            input.set_text("AXValue", LINE_FOLDER);
+            nap(500);
+            input.set_flag("AXFocused", true);
+            nap(300);
+            if input.text("AXValue").trim() != LINE_FOLDER || !input.flag("AXFocused") { return false; }
+            ax::press_return(self.pid);
+            until(10_000, || {
+                if self.panel().is_some() { return Some(true); }
+                input.text("AXValue").trim().is_empty().then_some(false)
+            }).unwrap_or(false)
         }
 
         fn close_panel(&self) {
@@ -911,8 +937,12 @@ pub(crate) mod os {
                 let resting = |pid: i32| woke_at.get(&pid).map(|t| now_ms() - t > REST_MS).unwrap_or(true);
                 let r = links().get(&mailbox).ok_or("that chat is not linked").and_then(|chat| add_folder(&first_pages(&apps()), chat, &folder, &resting));
                 say(&format!("folder for {}: {}", mailbox, r.err().unwrap_or("added")));
-                if r.is_ok() { notify(&format!("Folder added for {}", mailbox), &format!("This chat can now read and change {}", folder)); }
-                crate::approve::folder_done(&conn, id, r.err());
+                match r {
+                    Ok(true) => notify(&format!("Click Allow to share a folder with {}", mailbox), &format!("The Claude app asks about {}", folder)),
+                    Ok(false) => notify(&format!("Folder added for {}", mailbox), &format!("This chat can now read and change {}", folder)),
+                    Err(_) => {}
+                }
+                crate::approve::folder_done(&conn, id, r);
                 continue;
             }
             let mut todo = vec![];

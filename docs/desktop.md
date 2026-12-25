@@ -45,11 +45,11 @@ This works for text: HTML, CSS, SVG, JSON. Up to 20 files per message and 512 KB
 
 ### Images and other files: share a folder (macOS)
 
-Tell the agent "share these screenshots with the chat". It puts them in a folder and asks if it may add that folder to the chat. After your yes, agent-bus makes the clicks for you: **+**, **Add folder**, the path, **Open**. The Claude app comes to the front for about 10 seconds; leave the keyboard alone until your own window is back. A notification names the folder and the chat.
+Tell the agent "share these screenshots with the chat". It puts them in a folder and asks if it may add that folder to the chat. After your yes, agent-bus makes the clicks for you: **+**, **Add folder**, the path, **Open**. The Claude app comes to the front for about 10 seconds; leave the keyboard alone until your own window is back. Then the Claude app asks "Allow Claude to access this folder?". Click **Allow** yourself; agent-bus never does, so no agent can open a folder without you. Until you answer, mail for that chat waits.
 
 You do this once per chat and folder. Later the agent puts more files there and tells the chat their names, and the chat can save files there for the agent.
 
-The chat can read and change everything in that folder, so it should hold copies of what the chat needs and nothing else. Your home folder, `~/Library`, hidden folders and whole disks are refused. agent-bus can't check that the agent asked you, so look at a notification you didn't expect. To take a folder away again, remove it in the chat.
+The chat can read and change everything in that folder, so it should hold copies of what the chat needs and nothing else. Your home folder, `~/Library`, hidden folders and whole disks are refused. If the box comes up and you didn't ask for it, click Cancel. To take a folder away again, remove it in the chat.
 
 It needs the watcher below, which has the permission to click, and a chat the watcher can wake. If a click doesn't work, for example because the menu changed, the folder window is closed, nothing is added, and the agent tells you how to add the folder by hand.
 

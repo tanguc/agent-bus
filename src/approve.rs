@@ -198,7 +198,11 @@ pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args
         "SELECT id FROM approvals WHERE kind='folder' AND chat=?1 AND answer=?2 AND status IN ('waiting', 'adding') AND created_at>?3 ORDER BY id DESC LIMIT 1",
         params![chat, folder, now_ms() - 5 * CLICK_MS], |x| x.get(0)).optional()?;
     let id = match busy { Some(id) => id, None => { save(conn, &r, "waiting", None)?; conn.last_insert_rowid() } };
-    if let Err(why) = clicked(conn, id)? {
+    let done = clicked(conn, id)?;
+    if done == Ok(true) {
+        out["waits_for_user"] = json!("the Claude app now asks the user \"Allow Claude to access this folder?\". Tell them to click Allow there: until then the chat has no folder and gets no mail. Nobody else may click it.");
+    }
+    if let Err(why) = done {
         if why == ADDING {
             return Ok(refuse("still_adding", why.into(), vec!["call share_folder again in a minute with the same folder: it says already once the folder is there".into()]));
         }
@@ -214,14 +218,15 @@ fn by_hand(chat: &str, folder: &str) -> String {
 const ADDING: &str = "this Mac is slow right now and the folder is still being added";
 
 // the watcher holds the permission to click, so it does that part
-fn clicked(conn: &Connection, id: i64) -> rusqlite::Result<Result<(), String>> {
+// true when the app asks the user to allow it
+fn clicked(conn: &Connection, id: i64) -> rusqlite::Result<Result<bool, String>> {
     let end = now_ms() + CLICK_MS;
     loop {
         #[cfg(test)]
         if let Some((n, _, _)) = next_folder(conn) { folder_done(conn, n, CLICK.with(|c| c.get())); }
         let (status, why): (String, Option<String>) = conn.query_row("SELECT status, question FROM approvals WHERE id=?1", [id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         match status.as_str() {
-            "added" => return Ok(Ok(())),
+            "added" => return Ok(Ok(why.is_some())),
             "failed" => return Ok(Err(why.unwrap_or_default())),
             _ if now_ms() > end => {
                 let n = conn.execute("UPDATE approvals SET status='failed', question='nobody took it' WHERE id=?1 AND status='waiting'", [id])?;
@@ -241,9 +246,9 @@ pub(crate) fn next_folder(conn: &Connection) -> Option<(i64, String, String)> {
     (n == 1).then_some(row)
 }
 
-pub(crate) fn folder_done(conn: &Connection, id: i64, problem: Option<&str>) {
-    let _ = conn.execute("UPDATE approvals SET status=?2, question=?3 WHERE id=?1",
-        params![id, if problem.is_some() { "failed" } else { "added" }, problem]);
+pub(crate) fn folder_done(conn: &Connection, id: i64, r: Result<bool, &str>) {
+    let (status, note) = match r { Ok(false) => ("added", None), Ok(true) => ("added", Some("the app asked the user")), Err(why) => ("failed", Some(why)) };
+    let _ = conn.execute("UPDATE approvals SET status=?2, question=?3 WHERE id=?1", params![id, status, note]);
 }
 
 // folders the user opened to a chat
@@ -282,7 +287,7 @@ pub(crate) fn connected_on_mac(conn: &Connection, chat: &str, agent: &str) -> bo
 
 #[cfg(test)]
 thread_local! {
-    pub(crate) static CLICK: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    pub(crate) static CLICK: std::cell::Cell<Result<bool, &'static str>> = const { std::cell::Cell::new(Ok(false)) };
     pub(crate) static BOX: std::cell::RefCell<(Verdict, Vec<String>)> = const { std::cell::RefCell::new((Verdict::Unavailable, vec![])) };
 }
 
@@ -512,11 +517,12 @@ mod tests {
         let share = || agent(&c, "share_folder", json!({"chat":"home/bar","folder":dir}));
         // needs no box
         answer_with(Verdict::No);
-        CLICK.with(|k| k.set(Some("no menu")));
+        CLICK.with(|k| k.set(Err("no menu")));
         let r = share();
         assert!(r["error"] == "not_added" && r["why"] == "no menu", "{}", r);
-        CLICK.with(|k| k.set(None));
-        assert_eq!(share()["folder"], real.as_str());
+        CLICK.with(|k| k.set(Ok(true)));
+        let r = share();
+        assert!(r["folder"] == real.as_str() && r["waits_for_user"].as_str().unwrap().contains("Allow"), "{}", r);
         assert_eq!(share()["already"], true);
         assert!(boxes().is_empty() && next_folder(&c).is_none());
         answer_with(Verdict::Yes);
