@@ -224,6 +224,20 @@ impl Chat {
     }
 }
 
+// pid and bundle path of the processes that look like the Claude app, from a list of
+// "pid executable". a copy under another name, "Claude Work.app", keeps accounts apart in the
+// Dock. helpers have their own executable name
+#[cfg(any(target_os = "macos", test))]
+fn claude_apps(list: &str) -> Vec<(i32, String)> {
+    list.lines().filter_map(|l| {
+        let (pid, exe) = l.trim().split_once(' ')?;
+        let bundle = exe.trim().strip_suffix("/Contents/MacOS/Claude")?;
+        let name = bundle.rsplit('/').next()?.strip_suffix(".app")?;
+        if name != "Claude" && !name.starts_with("Claude ") { return None; }
+        Some((pid.parse().ok()?, bundle.to_string()))
+    }).collect()
+}
+
 // whether an app has our extension running, from a list of "pid ppid command". two apps can
 // be open on one account, and only one of them has it
 #[cfg(any(target_os = "macos", test))]
@@ -278,8 +292,10 @@ mod os {
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
+    use std::sync::Mutex;
     use std::time::Duration;
 
+    const BUNDLE_ID: &str = "com.anthropic.claudefordesktop";
     const NO_BOX: &str = "the message box was not found";
     const OUT_OF_VIEW: &str = "its window is hidden but the app is in front";
     const NO_SERVER: &str = "the Claude app that shows this chat runs without the agent-bus extension. open the app you installed it in, or install it in this one";
@@ -348,11 +364,25 @@ mod os {
     }
 
     fn apps() -> Vec<i32> {
-        let out = Command::new("/bin/ps").args(["-axo", "pid=,comm="]).output().map(|o| o.stdout).unwrap_or_default();
-        String::from_utf8_lossy(&out).lines()
-            .filter(|l| l.ends_with("/Claude.app/Contents/MacOS/Claude"))
-            .filter_map(|l| l.split_whitespace().next()?.parse().ok())
-            .collect()
+        named_apps().into_iter().map(|(pid, _)| pid).collect()
+    }
+
+    // pid and name, such as "Claude" or "Claude Work"
+    fn named_apps() -> Vec<(i32, String)> {
+        // the bundle id is read once per process
+        static KNOWN: Mutex<Option<HashMap<(i32, String), bool>>> = Mutex::new(None);
+        let out = Command::new("/bin/ps").args(["-axww", "-o", "pid=,comm="]).output().map(|o| o.stdout).unwrap_or_default();
+        let found = claude_apps(&String::from_utf8_lossy(&out));
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let known = known.get_or_insert_with(HashMap::new);
+        known.retain(|k, _| found.contains(k));
+        found.into_iter().filter(|k| *known.entry(k.clone()).or_insert_with(|| {
+            let out = Command::new("/usr/bin/defaults").args(["read", &format!("{}/Contents/Info", k.1), "CFBundleIdentifier"]).output();
+            out.map(|o| String::from_utf8_lossy(&o.stdout).trim() == BUNDLE_ID).unwrap_or(false)
+        })).map(|(pid, bundle)| {
+            let name = bundle.rsplit('/').next().unwrap_or("").trim_end_matches(".app").to_string();
+            (pid, name)
+        }).collect()
     }
 
     // never looks inside a page it comes across: a chat holds its artifact as a page of its
@@ -540,11 +570,15 @@ mod os {
         keeps_display_on(&String::from_utf8_lossy(&out))
     }
 
+    fn processes() -> String {
+        let out = Command::new("/bin/ps").args(["-axww", "-o", "pid=,ppid=,command="]).output().map(|o| o.stdout).unwrap_or_default();
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     // the page of a chat, ready to type into: opens the chat from the sidebar and brings its
     // window up where that disturbs nobody. `resting` says the app was not woken just now
     fn reach(shown: &[Page], chat: &str, away: bool, resting: &dyn Fn(i32) -> bool) -> Result<Page, &'static str> {
-        let list = Command::new("/bin/ps").args(["-axww", "-o", "pid=,ppid=,command="]).output().map(|o| o.stdout).unwrap_or_default();
-        let list = String::from_utf8_lossy(&list);
+        let list = processes();
         // Claude can't read its mail in an app without our server
         let (able, others): (Vec<&Page>, Vec<&Page>) = shown.iter().partition(|p| has_server(&list, p.pid));
         let open = able.iter().copied().find(|p| p.id == chat);
@@ -853,8 +887,14 @@ mod os {
         for n in names { println!("  {}", n); }
         if l.is_empty() { println!("  no chat linked yet: say \"check your mailbox\" in a chat that joined the bus"); }
         for (v, r) in versions() { println!("  {}", describe(&v, r["result"].as_str())); }
-        if on && apps().iter().any(|p| !stays_live(*p)) {
-            println!("  a hidden window can only be woken for the chat it shows: start Claude with {} (docs/desktop.md)", LIVE_OPTION);
+        let (running, list) = (named_apps(), processes());
+        for (pid, name) in &running {
+            println!("  open: {} (pid {}), {}, {}", name, pid,
+                if has_server(&list, *pid) { "has agent-bus" } else { "without agent-bus, its chats can't be woken" },
+                if stays_live(*pid) { "opens other chats in a hidden window" } else { "a hidden window is woken only for the chat it shows" });
+        }
+        if on && running.iter().any(|(p, _)| !stays_live(*p)) {
+            println!("  for hidden windows, start Claude with {} (docs/desktop.md)", LIVE_OPTION);
         }
         println!("log: {}", dir().join("log").display());
         if action == "on" && !on { std::process::exit(1); }
@@ -909,6 +949,14 @@ mod tests {
     fn the_open_chat_changes_only_where_nobody_looks() {
         assert!(may_switch(true, true, false) && may_switch(true, false, false) && may_switch(false, false, true));
         assert!(!may_switch(false, true, true) && !may_switch(false, false, false));
+    }
+
+    #[test]
+    fn copies_of_the_app_under_other_names_are_found() {
+        let l = "   10 /Applications/Claude.app/Contents/MacOS/Claude\n12345 /Applications/Claude Work 2.app/Contents/MacOS/Claude\n   12 /Applications/Claude Work.app/Contents/Frameworks/Claude Helper.app/Contents/MacOS/Claude Helper\n   13 /Applications/ClaudeBar.app/Contents/MacOS/ClaudeBar\n   14 /Applications/Other.app/Contents/MacOS/Claude\n   15 claude";
+        assert_eq!(claude_apps(l), vec![(10, "/Applications/Claude.app".to_string()), (12345, "/Applications/Claude Work 2.app".to_string())]);
+        let l = "20 1 /Applications/Claude Work.app/Contents/MacOS/Claude --user-data-dir=/x/a b\n21 20 /x/disclaimer -- /bin/sh\n22 21 /u/bin/agent-bus serve";
+        assert!(has_server(l, 20));
     }
 
     #[test]
