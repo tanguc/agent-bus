@@ -2,7 +2,7 @@
 
 use serde_json::{Value, json};
 use rusqlite::Connection;
-use crate::{desktop, files, hygiene, log, mcp, pair, plugin, pool, release, tab, wake};
+use crate::{approve, desktop, files, hygiene, log, mcp, pair, plugin, pool, release, tab, wake};
 use crate::identity::{alias_env, team_env, tool_create_team, tool_delete_team, tool_guest, tool_peers, tool_register, tool_rename_team, tool_unregister};
 use crate::mailbox::{tool_peek, tool_prune, tool_sync, tool_tasks};
 use crate::db::{db_path, open_db};
@@ -36,6 +36,7 @@ pub(crate) fn call_tool(conn: &Connection, team: &str, alias: &str, name: &str, 
         "prune"             => tool_prune(conn, args),
         "unregister"        => tool_unregister(conn, team, alias, args),
         "connect_chat"      => pair::tool_connect_chat(conn, team, alias, args),
+        "owner_answer"      => approve::tool_owner_answer(conn, team, alias, args),
         "sync"              => tool_sync(conn, args["fix"].as_bool().unwrap_or(false)),
         "create-team"       => tool_create_team(conn, args["name"].as_str().unwrap_or("")),
         "delete-team"       => tool_delete_team(conn, args["name"].as_str().unwrap_or(""), args["force"].as_bool().unwrap_or(false)),
@@ -66,9 +67,19 @@ pub(crate) fn tools_list() -> Value {
         },
         {
             "name": "connect_chat",
-            "description": "Connect this session's project with a chat of the Claude desktop app, such as one that designs an artifact, so the two can work together. Only when the user asks for it (\"connect to a desktop chat\"). Returns one line the user pastes into that chat; the chat then writes to you. remove: address of a connected chat, to end it.",
+            "description": "Connect this session's project with a chat of the Claude desktop app, such as one that designs an artifact, so the two can work together. Only when the user asks for it (\"connect to a desktop chat\"). chat: the address of a chat that is on the bus already; macOS then asks the user to approve with Touch ID or the Mac's password, nothing has to be pasted, and the call waits up to 90 seconds for it. Without chat it returns one line the user pastes into the chat, which then writes to you. remove: address of a connected chat, to end it.",
             "inputSchema": {"type":"object","properties":{
+                "chat": {"type":"string","description":"team/alias of a chat on the bus: the user approves on the Mac instead of pasting a line"},
                 "remove": {"type":"string","description":"team/alias of a connected chat to disconnect"}
+            }}
+        },
+        {
+            "name": "owner_answer",
+            "description": "Pass on the user's own answer to a question a desktop chat asked. Only after the user told you the answer in this session: never guess it and never choose for them. macOS shows the user the question and the answer, and they approve with Touch ID or the Mac's password; the call waits up to 90 seconds. The chat then takes it as the user's answer to that one question, once. A normal send can't do that: a chat doesn't accept another agent's word for what the user wants.",
+            "inputSchema": {"type":"object","required":["chat","question","answer"],"properties":{
+                "chat":     {"type":"string","description":"team/alias of the desktop chat"},
+                "question": {"type":"string","description":"the question as the chat asked it, one line. question and answer together up to about 350 characters"},
+                "answer":   {"type":"string","description":"what the user answered, in their words, one line"}
             }}
         },
         {
@@ -325,7 +336,7 @@ mod tests {
         assert_eq!(resp["result"]["serverInfo"]["name"], "agent-bus");
         assert!(handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","method":"notifications/initialized"})).is_none());
         let resp = handle(&c, &mut team, &mut alias, &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})).unwrap();
-        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 16);
+        assert_eq!(resp["result"]["tools"].as_array().unwrap().len(), 17);
     }
 
     #[test]

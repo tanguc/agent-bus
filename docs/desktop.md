@@ -29,6 +29,14 @@ Pasting the line is your permission for that one agent: the chat does the work i
 
 If the watcher below runs, the line also links the chat, so new mail wakes it. You can start in the chat too: "connect this chat to acme/api". A chat that isn't connected asks you before each answer; both sides are told so, and offer to connect. To end a connection, say "disconnect" on either side.
 
+### Approve on the Mac instead (macOS)
+
+A chat that new mail wakes already doesn't need the line. Say "connect to acme-desk/landing-page" in the Claude Code session, and macOS shows a box that names the agent and the chat. Touch ID or your Mac's password connects them.
+
+The same box lets an agent pass on an answer you gave it. A chat doesn't believe an agent that says "the user wants blue". When you have told the agent, it can ask you to confirm: the box shows the chat's question and your answer in full, and the chat then takes it as your answer to that one question.
+
+An agent can open the box but can't approve it. Closing it means no, and after two boxes without a yes an agent has to wait 10 minutes. You have to be at the Mac, so connect the chats you need before you leave. The box protects you from an agent that claims you agreed. It doesn't protect against a program on your Mac that changes the files in `~/.agent-bus` itself.
+
 ### Files
 
 Most chats can't write to your disk, and they don't have to. The chat passes the text of its files to the extension, which runs on your Mac and saves them in `~/.agent-bus/files/`. The agent gets the paths and copies what it needs into the project; Claude Code may ask you once for access to that folder. In the other direction, the chat gets the text of the files an agent sends.
@@ -50,7 +58,7 @@ It needs the accessibility permission (System Settings > Privacy & Security > Ac
 
 A chat is linked to its mailbox when it joins the bus or polls while the watcher runs: Claude writes a one-time code such as `[bus-link 4f2a9c1e]` in its answer, and the watcher looks for it on the page. A line from "connect to a desktop chat" carries a code already. Leave the chat open until its answer is finished.
 
-The watcher sends only when Claude isn't answering in the chat, no question card waits for you there, the message box is empty and you aren't typing elsewhere in the app. A question card takes the next message as your answer, so mail waits until you have answered. Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
+The watcher sends only when Claude isn't answering in the chat, no question card waits for you there, the message box is empty and you aren't typing elsewhere in the app. A question card takes the next message as your answer, so mail waits until you have answered. Only an answer you approved on the Mac still goes through. Otherwise it tries again every few seconds, and shows a notification once after 20 seconds.
 
 An app window shows one chat at a time. What happens to mail for another chat, or for a window you can't see, depends on whether you are there:
 

@@ -12,6 +12,9 @@ use crate::db::{bus_home, now_ms, short_id};
 
 // never the content of a message: whoever can write to the bus would speak as the user
 const LINE: &str = "check your mailbox (automatic: new mail arrived, this answers no question)";
+// for an answer the user approved on the Mac (approve.rs): the only one that goes out while
+// a question is open
+const LINE_ANSWER: &str = "check your mailbox (automatic: the user's answer arrived)";
 const CODE_TTL_MS: i64 = 30 * 60_000;
 const GAP_MS: i64 = 60_000;
 const HOUR_MS: i64 = 3_600_000;
@@ -530,10 +533,10 @@ pub(crate) mod os {
         // text and Return. nobody can have started a draft since; an answer may have ended.
         // whether the line went out doesn't show, only that the mail gets read, so there is no
         // second try before AGAIN_MIN
-        fn wake_unseen(&self, line: &str, waited: i64) -> Result<(), &'static str> {
+        fn wake_unseen(&self, line: &str, waited: i64, answer: bool) -> Result<(), &'static str> {
             // typed into from another desktop, or about to be looked at
             if self.app.flag("AXFrontmost") { return Err(OUT_OF_VIEW); }
-            if self.asking() { return Err(ASKING); }
+            if !answer && self.asking() { return Err(ASKING); }
             if self.button(is_stop) && waited < OLD_ANSWER_MS { return Err(BUSY); }
             let input = self.input()?;
             let value = input.text("AXValue");
@@ -546,9 +549,9 @@ pub(crate) mod os {
             Ok(())
         }
 
-        fn wake(&self, line: &str, waited: i64) -> Result<(), &'static str> {
-            if !self.usable() { return self.wake_unseen(line, waited); }
-            if self.asking() { return Err(ASKING); }
+        fn wake(&self, line: &str, waited: i64, answer: bool) -> Result<(), &'static str> {
+            if !self.usable() { return self.wake_unseen(line, waited, answer); }
+            if !answer && self.asking() { return Err(ASKING); }
             if self.button(is_stop) { return Err(BUSY); }
             let input = self.input()?;
             let value = || input.text("AXValue").trim().to_string();
@@ -565,7 +568,7 @@ pub(crate) mod os {
             input.set_flag("AXFocused", true);
             nap(300);
             // Return goes out only while the box holds exactly our line
-            if value() == line && input.flag("AXFocused") && self.button(is_send) && !self.button(is_stop) && !self.asking() {
+            if value() == line && input.flag("AXFocused") && self.button(is_send) && !self.button(is_stop) && (answer || !self.asking()) {
                 ax::press_return(self.pid);
                 for _ in 0..12 {
                     nap(250);
@@ -669,11 +672,11 @@ pub(crate) mod os {
 
     // debug builds can send a harmless line to a real chat. a release build can't: it holds
     // the accessibility permission, and the line must not be anybody else's choice
-    fn line() -> String {
+    fn line(answer: bool) -> String {
         if cfg!(debug_assertions) {
             if let Ok(l) = std::env::var("AGENT_BUS_CHAT_WAKE_LINE") { return l; }
         }
-        LINE.into()
+        if answer { LINE_ANSWER } else { LINE }.into()
     }
 
     fn set_state(s: &str) { let _ = fs::write(state_path(), s); }
@@ -782,13 +785,17 @@ pub(crate) mod os {
             let mut todo = vec![];
             for (mailbox, chat) in links() {
                 let Some((t, a)) = mailbox.split_once('/') else { continue };
-                let top = if mailbox::unread_count(&conn, t, a) == 0 { 0 } else {
-                    mailbox::unread_messages(&conn, t, a).unwrap_or_default().iter().filter_map(|m| m["id"].as_i64()).max().unwrap_or(0)
+                let ids: Vec<i64> = if mailbox::unread_count(&conn, t, a) == 0 { vec![] } else {
+                    mailbox::unread_messages(&conn, t, a).unwrap_or_default().iter().filter_map(|m| m["id"].as_i64()).collect()
                 };
+                let top = ids.iter().copied().max().unwrap_or(0);
                 let c = chats.entry(mailbox.clone()).or_default();
                 match c.step(top, now) {
                     Step::Nothing => {}
-                    s => todo.push((mailbox.clone(), chat, top, s == Step::Try)),
+                    s => {
+                        let answer = crate::approve::has_answer(&conn, &mailbox, &ids);
+                        todo.push((mailbox.clone(), chat, top, s == Step::Try, answer));
+                    }
                 }
             }
             let waiting = !codes().is_empty();
@@ -808,7 +815,7 @@ pub(crate) mod os {
             opened = now_open;
             if waiting { link_shown_codes(&shown); }
             let mut moved = false;
-            for (mailbox, chat, top, may_send) in todo {
+            for (mailbox, chat, top, may_send, answer) in todo {
                 let c = chats.get_mut(&mailbox).unwrap();
                 // the pages move on while one chat after the other is opened
                 if moved { shown = pages(&opened); moved = false; }
@@ -820,7 +827,7 @@ pub(crate) mod os {
                         let resting = |pid: i32| woke_at.get(&pid).map(|t| now_ms() - t > REST_MS).unwrap_or(true);
                         reach(&shown, &chat, away(), &resting).and_then(|p| {
                             moved = !was;
-                            let r = p.wake(&line(), waited);
+                            let r = p.wake(&line(answer), waited, answer);
                             let v = version_of(p.pid, &mut app_versions);
                             if r.is_ok() { save_version(&v, WORKS); woke_at.insert(p.pid, now_ms()); }
                             // the page may have changed since the last look

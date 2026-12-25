@@ -33,6 +33,7 @@ mod db;
 #[cfg(target_os = "macos")]
 mod ax;
 mod app_install;
+mod approve;
 mod chat_wake;
 mod desktop;
 mod pair;
