@@ -224,6 +224,26 @@ impl Chat {
     }
 }
 
+// whether an app has our extension running, from a list of "pid ppid command". two apps can
+// be open on one account, and only one of them has it
+#[cfg(any(target_os = "macos", test))]
+fn has_server(list: &str, app: i32) -> bool {
+    let rows: HashMap<i32, (i32, bool)> = list.lines().filter_map(|l| {
+        let mut w = l.split_whitespace();
+        let (pid, ppid) = (w.next()?.parse().ok()?, w.next()?.parse().ok()?);
+        Some((pid, (ppid, l.trim_end().ends_with("/agent-bus serve"))))
+    }).collect();
+    rows.iter().filter(|(_, (_, ours))| *ours).any(|(pid, _)| {
+        let mut at = *pid;
+        for _ in 0..8 {
+            let Some((up, _)) = rows.get(&at) else { return false };
+            if *up == app { return true; }
+            at = *up;
+        }
+        false
+    })
+}
+
 // from the list of `pmset -g assertions`
 #[cfg(any(target_os = "macos", test))]
 fn keeps_display_on(list: &str) -> bool {
@@ -262,6 +282,7 @@ mod os {
 
     const NO_BOX: &str = "the message box was not found";
     const OUT_OF_VIEW: &str = "its window is hidden but the app is in front";
+    const NO_SERVER: &str = "the Claude app that shows this chat runs without the agent-bus extension. open the app you installed it in, or install it in this one";
     const NOT_OPEN: &str = "another chat is open, it will be opened once the Mac has not been used for 3 minutes";
     const NO_LINK: &str = "that chat is not in the sidebar of an open Claude app: open the app, or pin the chat";
     const BUSY: &str = "claude is busy in that chat";
@@ -522,8 +543,14 @@ mod os {
     // the page of a chat, ready to type into: opens the chat from the sidebar and brings its
     // window up where that disturbs nobody. `resting` says the app was not woken just now
     fn reach(shown: &[Page], chat: &str, away: bool, resting: &dyn Fn(i32) -> bool) -> Result<Page, &'static str> {
-        let open = shown.iter().find(|p| p.id == chat);
-        let from = open.or_else(|| shown.iter().find(|p| p.link_to(chat).is_some())).ok_or(NO_LINK)?;
+        let list = Command::new("/bin/ps").args(["-axww", "-o", "pid=,ppid=,command="]).output().map(|o| o.stdout).unwrap_or_default();
+        let list = String::from_utf8_lossy(&list);
+        // Claude can't read its mail in an app without our server
+        let (able, others): (Vec<&Page>, Vec<&Page>) = shown.iter().partition(|p| has_server(&list, p.pid));
+        let open = able.iter().copied().find(|p| p.id == chat);
+        let Some(from) = open.or_else(|| able.iter().copied().find(|p| p.link_to(chat).is_some())) else {
+            return Err(if others.iter().any(|p| p.id == chat || p.link_to(chat).is_some()) { NO_SERVER } else { NO_LINK });
+        };
         let pid = from.pid;
         if open.is_none() && !may_switch(away, from.page.in_view(), stays_live(pid)) { return Err(NOT_OPEN); }
         if open.is_none() && !resting(pid) { return Err(BUSY_OTHER); }
@@ -646,7 +673,7 @@ mod os {
         let start = release::stamp(&exe);
         let mut chats: HashMap<String, Chat> = HashMap::new();
         let mut opened: Vec<i32> = vec![];
-        let mut last_reason = String::new();
+        let mut last_reason: HashMap<String, &str> = HashMap::new();
         let mut app_versions: HashMap<i32, String> = HashMap::new();
         let mut next_check = 0;
         let mut next_open = 0;
@@ -730,15 +757,14 @@ mod os {
                 match r {
                     Ok(()) => {
                         c.done(top, now_ms());
-                        last_reason.clear();
+                        last_reason.remove(&mailbox);
                         say(&format!("woke {}{}", mailbox, if c.tries > 1 { format!(", try {}", c.tries) } else { String::new() }));
                         if c.tries == STUCK_AFTER {
                             notify(&format!("New mail for {}", mailbox), "Claude was asked several times and has not read it. Look at that chat: it may wait for you, or have reached a limit.");
                         }
                     }
                     Err(why) => {
-                        let reason = format!("{}: {}", mailbox, why);
-                        if reason != last_reason { say(&reason); last_reason = reason; }
+                        if last_reason.insert(mailbox.clone(), why) != Some(why) { say(&format!("{}: {}", mailbox, why)); }
                         if c.should_notify(top, now_ms()) {
                             notify(&format!("New mail for {}", mailbox), &format!("Not delivered yet: {}.", why));
                         }
@@ -883,6 +909,12 @@ mod tests {
     fn the_open_chat_changes_only_where_nobody_looks() {
         assert!(may_switch(true, true, false) && may_switch(true, false, false) && may_switch(false, false, true));
         assert!(!may_switch(false, true, true) && !may_switch(false, false, false));
+    }
+
+    #[test]
+    fn an_app_is_known_by_the_server_below_it() {
+        let l = "  10     1 /Applications/Claude.app/Contents/MacOS/Claude\n  20     1 /Applications/Claude.app/Contents/MacOS/Claude --user-data-dir=/x/a b\n  21    20 /x/disclaimer -- /bin/sh /x/launch.sh\n  22    21 /u/bin/agent-bus serve\n  30     5 /u/bin/agent-bus serve\n   5     1 claude";
+        assert!(has_server(l, 20) && !has_server(l, 10));
     }
 
     #[test]

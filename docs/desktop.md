@@ -51,7 +51,7 @@ An app window shows one chat at a time. What happens to mail for another chat, o
 | The chat is open, its window is hidden | woken, the window stays where it is | the window comes to the front, then woken |
 | Another chat is open | waits, or opened and woken if the window is hidden and the app has the option below | opened from the sidebar, then woken |
 
-So chats keep working while you are away. When you come back, the app can show a different chat than the one you left. The watcher doesn't leave a chat with a draft or an answer in progress, and doesn't bring a window up over a film or a call. The app has to be running, and the chat has to be in its sidebar: pin a chat you use for this, so that it stays there.
+So chats keep working while you are away. When you come back, the app can show a different chat than the one you left. The watcher doesn't leave a chat with a draft or an answer in progress, and doesn't bring a window up over a film or a call. The app has to be running with the agent-bus extension in it (two apps can be open on one account, each has its own extensions), and the chat has to be in its sidebar: pin a chat you use for this, so that it stays there.
 
 A woken chat that doesn't read its mail, because of a usage limit for example, is asked again after 10 and 30 minutes, then 1, 2 and 4 hours.
 
