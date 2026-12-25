@@ -591,11 +591,11 @@ pub(crate) mod os {
     }
 
     // adds a folder to a chat with the clicks the user would make: +, Add folder, the path,
-    // Open. only for a folder the user approved on this Mac (approve.rs). the window of macOS
+    // Open. the user said yes to the agent that asked (share_folder in approve.rs). the window of macOS
     // takes the path only from the keyboard, so the app has to be in front for some seconds
     fn add_folder(shown: &[Page], chat: &str, folder: &str, resting: &dyn Fn(i32) -> bool) -> Result<(), &'static str> {
         let before = Element::front_app();
-        // the user approved it just now and expects the window to change
+        // the user agreed to it just now and expects the window to change
         let r = reach(shown, chat, true, resting).and_then(|p| {
             let r = p.choose_folder(folder);
             if r.is_err() { p.close_panel(); }
@@ -637,7 +637,10 @@ pub(crate) mod os {
 
         fn choose_folder(&self, folder: &str) -> Result<(), &'static str> {
             self.show_folder(folder)?.perform("AXPress");
-            until(6000, || self.panel().is_none().then_some(())).ok_or("the folder window did not close")
+            until(15_000, || self.panel().is_none().then_some(())).ok_or("the folder window did not close")?;
+            // next to the message box, until the next message goes out
+            let name = folder.rsplit('/').next().unwrap_or("");
+            until(8000, || self.shows(name).then_some(())).ok_or("the chat does not show the folder")
         }
 
         // everything up to the last click: the window shows the folder, this is its Open button
@@ -645,19 +648,19 @@ pub(crate) mod os {
             if self.panel().is_some() { return Err("a window is open in that chat already"); }
             if let Some(w) = self.page.child("AXWindow") { w.perform("AXRaise"); }
             self.app.set_flag("AXFrontmost", true);
-            until(3000, || self.app.flag("AXFrontmost").then_some(())).ok_or(STILL_HIDDEN)?;
+            until(8000, || self.app.flag("AXFrontmost").then_some(())).ok_or(STILL_HIDDEN)?;
             let plus = self.plus().ok_or("the + button next to the message box was not found")?;
             plus.perform("AXPress");
-            let item = until(3000, || all(&self.page, &|role, e| role == "AXMenuItem" && ADD_FOLDER.contains(&e.text("AXTitle").trim())).into_iter().next());
+            let item = until(8000, || all(&self.page, &|role, e| role == "AXMenuItem" && ADD_FOLDER.contains(&e.text("AXTitle").trim())).into_iter().next());
             let Some(item) = item else {
                 plus.perform("AXPress");
                 return Err("the menu of that chat has no \"Add folder\"");
             };
             item.perform("AXPress");
-            until(6000, || (self.focused_window() == PANEL).then_some(())).ok_or("the window to choose a folder did not open")?;
+            until(15_000, || (self.focused_window() == PANEL).then_some(())).ok_or("the window to choose a folder did not open")?;
             nap(500);
             self.key(PANEL, ax::KEY_G, true)?;
-            let field = until(3000, || self.app.child("AXFocusedUIElement").filter(|e| e.text("AXIdentifier") == "PathTextField"))
+            let field = until(8000, || self.app.child("AXFocusedUIElement").filter(|e| e.text("AXIdentifier") == "PathTextField"))
                 .ok_or("the folder window did not take the path")?;
             field.set_text("AXValue", folder);
             nap(700);
@@ -665,7 +668,7 @@ pub(crate) mod os {
             self.key(PATH_WINDOW, ax::KEY_RETURN, false)?;
             // Open takes the folder the window shows, or a row somebody clicked in it
             let name = folder.rsplit('/').next().unwrap_or("");
-            until(4000, || {
+            until(8000, || {
                 if self.focused_window() != PANEL { return None; }
                 let panel = self.panel()?;
                 let at = all(&panel, &|role, e| role == "AXPopUpButton" && e.text("AXIdentifier") == "where popup").into_iter().next()?;
@@ -821,10 +824,12 @@ pub(crate) mod os {
         out.map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("certificate")).unwrap_or(false)
     }
 
+    // Interactive: as a Background process it got no cpu time on a busy Mac, and one look at the
+    // process list took minutes
     pub(super) fn plist(exe: &str, log: &str, home: Option<&str>) -> String {
         let x = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         let env = home.map(|h| format!("\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>AGENT_BUS_HOME</key>\n\t\t<string>{}</string>\n\t</dict>\n", x(h))).unwrap_or_default();
-        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>chat-wake</string>\n\t\t<string>run</string>\n\t</array>\n{}\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ProcessType</key>\n\t<string>Background</string>\n\t<key>StandardErrorPath</key>\n\t<string>{}</string>\n</dict>\n</plist>\n",
+        format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n\t<key>Label</key>\n\t<string>{}</string>\n\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>{}</string>\n\t\t<string>chat-wake</string>\n\t\t<string>run</string>\n\t</array>\n{}\t<key>RunAtLoad</key>\n\t<true/>\n\t<key>KeepAlive</key>\n\t<true/>\n\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>StandardErrorPath</key>\n\t<string>{}</string>\n</dict>\n</plist>\n",
             AGENT, x(exe), env, x(log))
     }
 
@@ -906,6 +911,7 @@ pub(crate) mod os {
                 let resting = |pid: i32| woke_at.get(&pid).map(|t| now_ms() - t > REST_MS).unwrap_or(true);
                 let r = links().get(&mailbox).ok_or("that chat is not linked").and_then(|chat| add_folder(&first_pages(&apps()), chat, &folder, &resting));
                 say(&format!("folder for {}: {}", mailbox, r.err().unwrap_or("added")));
+                if r.is_ok() { notify(&format!("Folder added for {}", mailbox), &format!("This chat can now read and change {}", folder)); }
                 crate::approve::folder_done(&conn, id, r.err());
                 continue;
             }

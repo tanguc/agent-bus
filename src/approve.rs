@@ -1,10 +1,10 @@
 // the user's yes, given to macOS and not to an agent. an agent may ask for the box, but only
-// Touch ID or the Mac's password closes it with a yes. three things need one: connecting a chat of
-// the desktop app without pasting a line there, passing on one answer of the user, and opening
-// a folder of this Mac to a chat.
+// Touch ID or the Mac's password closes it with a yes. two things need one: connecting a chat of
+// the desktop app without pasting a line there, and passing on one answer of the user. opening a
+// folder to a chat doesn't: the user says yes to the agent, and the watcher shows a notification.
 // the approvals table is written here only, and its rows are what a chat is told to trust
 
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use crate::chat_wake;
 use crate::db::now_ms;
@@ -155,11 +155,10 @@ pub(crate) fn tool_owner_answer(conn: &Connection, team: &str, alias: &str, args
     Ok(out)
 }
 
-const CLICK_MS: i64 = 60_000;
-const MAX_COUNT: usize = 1000;
+const CLICK_MS: i64 = 120_000;
 
-// a folder a chat may get, as the box shows it. links are followed first, so the box names
-// what is really opened
+// a folder a chat may get. links are followed first, so everyone reads the name of what is
+// really opened
 fn folder_of(args: &Value) -> Result<String, Value> {
     let no = |why: String| refuse("bad_folder", why, vec![
         "make a folder that holds only what the chat should see, for example in ~/Documents or in the project, copy the files there and pass its full path".into()]);
@@ -169,7 +168,7 @@ fn folder_of(args: &Value) -> Result<String, Value> {
     if !p.is_absolute() { return Err(no("folder has to be a full path".into())); }
     let p = std::fs::canonicalize(&p).ok().filter(|p| p.is_dir()).ok_or_else(|| no(format!("there is no folder {}", p.display())))?;
     let s = p.to_str().filter(|s| plain(s).as_deref() == Some(*s))
-        .ok_or_else(|| no(format!("its path has to be plain text of at most {} characters, because the approval box shows all of it", MAX_TEXT)))?;
+        .ok_or_else(|| no(format!("its path has to be plain text of at most {} characters", MAX_TEXT)))?;
     let home = std::fs::canonicalize(&home).unwrap_or(home);
     let hidden = p.components().any(|c| c.as_os_str().to_string_lossy().starts_with('.'));
     let depth = p.components().count();
@@ -177,18 +176,6 @@ fn folder_of(args: &Value) -> Result<String, Value> {
         return Err(no(format!("{} is too wide or holds settings, so it can't be shared", s)));
     }
     Ok(s.into())
-}
-
-// files in the folder and below it, None when there are more than anyone would read about
-fn count(folder: &str) -> Option<usize> {
-    let (mut todo, mut n) = (vec![std::path::PathBuf::from(folder)], 0);
-    while let Some(d) = todo.pop() {
-        for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) { todo.push(e.path()); } else { n += 1; }
-            if n > MAX_COUNT || todo.len() > MAX_COUNT { return None; }
-        }
-    }
-    Some(n)
 }
 
 pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args: &Value) -> rusqlite::Result<Value> {
@@ -205,12 +192,16 @@ pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args
     if let Some(p) = chat_wake::problem(Some(&chat)).filter(|_| !cfg!(test)) {
         return Ok(refuse("nobody_to_click", p, vec![by_hand(&chat, &folder)]));
     }
-    let files = match count(&folder) { Some(1) => "1 file".into(), Some(n) => format!("{} files", n), None => format!("more than {} files", MAX_COUNT) };
     let r = Request { kind: "folder", agent: &agent, chat: &chat, question: None, answer: Some(&folder) };
-    let reason = format!("let the desktop chat {} read and change this folder, for {}.\n\nFolder: {}\n({})\n\nThe Claude app then comes to the front for some seconds. Leave the keyboard alone until it is done.", chat, agent, folder, files);
-    if let Err(e) = ask(conn, &r, &reason)? { return Ok(e); }
-    save(conn, &r, "approved", None)?;
-    if let Err(why) = clicked(conn, conn.last_insert_rowid())? {
+    // asked again while the watcher is still at it: wait for that one
+    let busy: Option<i64> = conn.query_row(
+        "SELECT id FROM approvals WHERE kind='folder' AND chat=?1 AND answer=?2 AND status IN ('waiting', 'adding') AND created_at>?3 ORDER BY id DESC LIMIT 1",
+        params![chat, folder, now_ms() - 5 * CLICK_MS], |x| x.get(0)).optional()?;
+    let id = match busy { Some(id) => id, None => { save(conn, &r, "waiting", None)?; conn.last_insert_rowid() } };
+    if let Err(why) = clicked(conn, id)? {
+        if why == ADDING {
+            return Ok(refuse("still_adding", why.into(), vec!["call share_folder again in a minute with the same folder: it says already once the folder is there".into()]));
+        }
         return Ok(refuse("not_added", why, vec![by_hand(&chat, &folder)]));
     }
     Ok(out)
@@ -219,6 +210,8 @@ pub(crate) fn tool_share_folder(conn: &Connection, team: &str, alias: &str, args
 fn by_hand(chat: &str, folder: &str) -> String {
     format!("the user can add it themselves: in the chat {} click +, then Add folder, and choose {}", chat, folder)
 }
+
+const ADDING: &str = "this Mac is slow right now and the folder is still being added";
 
 // the watcher holds the permission to click, so it does that part
 fn clicked(conn: &Connection, id: i64) -> rusqlite::Result<Result<(), String>> {
@@ -231,20 +224,20 @@ fn clicked(conn: &Connection, id: i64) -> rusqlite::Result<Result<(), String>> {
             "added" => return Ok(Ok(())),
             "failed" => return Ok(Err(why.unwrap_or_default())),
             _ if now_ms() > end => {
-                conn.execute("UPDATE approvals SET status='failed', question='took too long' WHERE id=?1 AND status<>'added'", [id])?;
-                return Ok(Err("the folder was not added in time".into()));
+                let n = conn.execute("UPDATE approvals SET status='failed', question='nobody took it' WHERE id=?1 AND status='waiting'", [id])?;
+                return Ok(Err(if n == 0 { ADDING } else { "the watcher that makes the clicks didn't react in 2 minutes. this Mac may be overloaded" }.into()));
             }
             _ => std::thread::sleep(std::time::Duration::from_millis(300)),
         }
     }
 }
 
-// the watcher's side: takes the next approved folder, once
+// the watcher's side: takes the next folder, once
 pub(crate) fn next_folder(conn: &Connection) -> Option<(i64, String, String)> {
     let row: (i64, String, String) = conn.query_row(
-        "SELECT id, chat, answer FROM approvals WHERE kind='folder' AND status='approved' AND created_at>?1 ORDER BY id LIMIT 1",
+        "SELECT id, chat, answer FROM approvals WHERE kind='folder' AND status='waiting' AND created_at>?1 ORDER BY id LIMIT 1",
         [now_ms() - CLICK_MS], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).ok()?;
-    let n = conn.execute("UPDATE approvals SET status='adding' WHERE id=?1 AND status='approved'", [row.0]).ok()?;
+    let n = conn.execute("UPDATE approvals SET status='adding' WHERE id=?1 AND status='waiting'", [row.0]).ok()?;
     (n == 1).then_some(row)
 }
 
@@ -510,25 +503,23 @@ mod tests {
     }
 
     #[test]
-    fn an_approved_folder_is_added_once_and_the_chat_hears_of_it() {
+    fn a_folder_is_added_once_and_the_chat_hears_of_it() {
         let c = ready();
         let dir = crate::db::bus_home().parent().unwrap().join(format!("share-{}", crate::db::short_id()));
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         for f in ["a.png", "sub/b.png"] { std::fs::write(dir.join(f), "x").unwrap(); }
         let real = std::fs::canonicalize(&dir).unwrap().to_str().unwrap().to_string();
         let share = || agent(&c, "share_folder", json!({"chat":"home/bar","folder":dir}));
+        // needs no box
         answer_with(Verdict::No);
-        assert_eq!(share()["error"], "refused");
-        assert!(folders(&c, "home/bar").is_empty() && next_folder(&c).is_none());
-        answer_with(Verdict::Yes);
         CLICK.with(|k| k.set(Some("no menu")));
         let r = share();
         assert!(r["error"] == "not_added" && r["why"] == "no menu", "{}", r);
         CLICK.with(|k| k.set(None));
         assert_eq!(share()["folder"], real.as_str());
-        assert!(boxes()[1].contains(&real) && boxes()[1].contains("(2 files)"), "{}", boxes()[1]);
         assert_eq!(share()["already"], true);
-        assert_eq!(boxes().len(), 2);
+        assert!(boxes().is_empty() && next_folder(&c).is_none());
+        answer_with(Verdict::Yes);
         agent(&c, "connect_chat", json!({"chat":"home/bar"}));
         agent(&c, "send", json!({"to":"home/bar","body":"look at a.png"}));
         let p = chat(&c, "poll", json!({"as":"bar"}));
@@ -537,14 +528,13 @@ mod tests {
     }
 
     #[test]
-    fn wide_and_private_folders_are_refused_before_the_box() {
+    fn wide_and_private_folders_are_refused() {
         let c = ready();
-        answer_with(Verdict::Yes);
         let home = crate::db::home_dir();
         for f in ["", "docs", "/", "/Users", "/Volumes", "/nowhere/at/all", home.to_str().unwrap(), home.join("Library").to_str().unwrap()] {
             assert_eq!(agent(&c, "share_folder", json!({"chat":"home/bar","folder":f}))["error"], "bad_folder", "{:?}", f);
         }
-        assert!(boxes().is_empty());
+        assert!(next_folder(&c).is_none());
         assert_eq!(chat(&c, "share_folder", json!({"as":"bar","chat":"home/bar","folder":"/"}))["error"], "not_in_desktop");
     }
 

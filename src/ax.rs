@@ -115,7 +115,11 @@ impl Element {
 
     // the app the user is in
     pub(crate) fn front_app() -> Option<Element> {
-        Element(Cf::own(unsafe { AXUIElementCreateSystemWide() })?).child("AXFocusedApplication")
+        // AXFocusedApplication fails for some apps, so ask launch services
+        let ask = |args: &[&str]| std::process::Command::new("/usr/bin/lsappinfo").args(args).output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).ok();
+        let pid = ask(&["info", "-only", "pid", &ask(&["front"])?])?;
+        Element::app(pid.rsplit('=').next()?.trim().parse().ok()?)
     }
 
     fn get(&self, name: &str) -> Option<Cf> {
